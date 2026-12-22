@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
+mod audio;
 mod canvas;
 mod cursor;
 mod editor;
+mod effects;
 mod fonts;
 mod ink;
 mod palette;
@@ -9,6 +11,8 @@ const HOLD: usize = 72;
 mod motion;
 mod notifications;
 use motion::{tint, Track};
+mod http;
+mod ocr;
 mod output;
 mod recorder;
 use recorder::Mode;
@@ -18,12 +22,14 @@ mod settings;
 mod styles;
 mod tray;
 mod ui;
+mod updates;
 use canvas::*;
 use std::{
     path::PathBuf,
     ptr::null_mut,
     sync::mpsc::{self, Receiver},
 };
+use styles::OutlineStyle;
 use ui::*;
 use windows_sys::Win32::{
     Foundation::*,
@@ -40,11 +46,25 @@ const COLORS: [u32; 6] = [0xff395d, 0xffb000, 0x00bf8c, 0x3465ff, 0x111322, WHIT
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Select,
+    Eraser,
+    BlurRect,
+    BlurBrush,
     Step,
     Pen,
     Arrow,
     Box,
     Text,
+}
+// Each toolbar slot keeps its last choice until the user switches it back.
+const TOOL_PAIRS: [[Tool; 2]; 3] = [
+    [Tool::Pen, Tool::BlurBrush],
+    [Tool::Arrow, Tool::Step],
+    [Tool::Box, Tool::BlurRect],
+];
+impl Tool {
+    fn group(self) -> Option<usize> {
+        TOOL_PAIRS.iter().position(|pair| pair.contains(&self))
+    }
 }
 #[derive(Clone)]
 struct Mark {
@@ -52,6 +72,7 @@ struct Mark {
     tool: Tool,
     pts: Vec<Pt>,
     color: u32,
+    outline: OutlineStyle,
     size: i32,
     text: Vec<u16>,
 }
@@ -59,10 +80,13 @@ struct Mark {
 enum Action {
     Font,
     Custom,
-    ArrowChoice(Tool),
+    ToolChoice(Tool),
     Mode(Mode),
     Film(Mode, bool),
+    AppAudio,
     AutoSave,
+    AutoUpdates,
+    CheckUpdates,
     Optimize,
     Settings,
     Record(usize),
@@ -73,6 +97,7 @@ enum Action {
     Move,
     Reselect,
     Picker,
+    Ocr,
     Region,
     Full,
     Format,
@@ -82,10 +107,16 @@ enum Action {
     Undo,
     Redo,
     Size,
+    Outline,
     Color(u32),
     Pick(Tool),
     Open,
     Home,
+}
+impl Action {
+    fn has_hold_menu(self) -> bool {
+        self == Self::Outline || matches!(self, Self::Pick(tool) if tool.group().is_some())
+    }
 }
 struct Shot {
     original: Canvas,
@@ -120,9 +151,9 @@ struct App {
     palette: Option<palette::Palette>,
     fonts: Option<fonts::Picker>,
     pointers: cursor::Pointers,
-    arrow: Tool,
-    holding: bool,
-    flyout: bool,
+    variants: [Tool; TOOL_PAIRS.len()],
+    holding: Option<Action>,
+    flyout: Option<[Tool; 2]>,
     mode: Mode,
     pending: Option<Mode>,
     controls: HWND,
@@ -134,20 +165,27 @@ struct App {
     banner: Option<windows::UI::Notifications::ToastNotification>,
     sequence: usize,
     prefs: settings::Preferences,
+    updates: updates::Updates,
     settings: bool,
     recording: Option<usize>,
     main: HWND,
     overlay: HWND,
-    toast: HWND,
-    hot: [bool; 4],
+    outline: HWND,
+    hot: [bool; settings::NAMES.len()],
+    ocr_select: bool,
+    ocr_worker: ocr::Worker,
+    ocr_job: Option<ocr::Job>,
+    #[cfg(test)]
+    ocr_text: Option<String>,
     icon: HICON,
     in_tray: bool,
     bar: Pt,
+    bar_width: i32,
     moving: Option<Pt>,
+    targets: selection::Targets,
     adjust: Option<selection::Adjustment>,
     hide_bar: bool,
     lens: Option<Pt>,
-    color_notice: Option<u32>,
     shot: Option<Shot>,
     desktop: Option<Desktop>,
     last: Option<(PathBuf, Canvas)>,
@@ -176,7 +214,11 @@ impl App {
             return;
         }
         let dc = GetDC(hw);
-        if hw == self.controls {
+        if hw == self.outline {
+            if let Some(session) = &self.session {
+                session.paint_outline(dc, w, h);
+            }
+        } else if hw == self.controls {
             if let Some(s) = &self.session {
                 let c = Canvas::new(w, h);
                 s.draw(&c);
@@ -186,11 +228,7 @@ impl App {
             self.paint_overlay(dc);
         } else {
             let c = Canvas::new(w, h);
-            if hw == self.main {
-                self.draw_page(&c)
-            } else {
-                self.notice(&c)
-            }
+            self.draw_page(&c);
             BitBlt(dc, 0, 0, w, h, c.dc, 0, 0, SRCCOPY);
         }
         ReleaseDC(hw, dc);
@@ -237,16 +275,14 @@ impl App {
         }
     }
     unsafe fn capture(&mut self, action: Action) {
-        if self.desktop.is_some() || self.saving.is_some() {
+        if self.desktop.is_some() || self.saving.is_some() || self.ocr_job.is_some() {
             return;
         }
         self.recording = None;
         self.moving = None;
-        self.color_notice = None;
         self.lens = None;
         self.status.clear();
         self.motion.reset(self.main);
-        self.preview_hide(false);
         self.shot = None;
         self.buttons.clear();
         ShowWindow(self.main, SW_HIDE);
@@ -257,9 +293,15 @@ impl App {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         );
+        self.targets = if action == Action::Picker {
+            selection::Targets::default()
+        } else {
+            selection::Targets::snapshot((x, y, w, h))
+        };
+        self.ocr_select = action == Action::Ocr;
         self.pending = if let Action::Film(mode, full) = action {
             if full {
-                self.begin_film((x, y, w, h), mode);
+                self.begin_film((x, y, w, h), mode, self.targets.focused);
                 return;
             }
             Some(mode)
@@ -278,7 +320,7 @@ impl App {
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
         let picker = action == Action::Picker;
-        self.shade = if action == Action::Region {
+        self.shade = if action == Action::Region || self.ocr_select {
             let mut dim = image.crop((0, 0, w, h));
             dim.darken();
             Some(dim)
@@ -297,7 +339,8 @@ impl App {
                 (cursor.y - y).clamp(0, h - 1),
             ),
         });
-        if action == Action::Region || self.pending.is_some() {
+        if action == Action::Region || self.ocr_select || self.pending.is_some() {
+            self.targets.point(self.desktop.as_ref().unwrap().end);
             self.motion.play(self.main, Track::Hint, 0., 1., 160);
         }
         if action == Action::Full {
@@ -339,7 +382,7 @@ impl App {
         self.status.clear();
         let styling = matches!(
             a,
-            Action::Color(_) | Action::Custom | Action::Font | Action::Size
+            Action::Outline | Action::Color(_) | Action::Custom | Action::Font | Action::Size
         );
         if !styling {
             self.finish_mark()
@@ -354,12 +397,11 @@ impl App {
                 self.open_fonts();
                 return;
             }
-            Action::ArrowChoice(t) => {
-                self.arrow = t;
-                self.act(Action::Pick(t))
-            }
             Action::Mode(mode) => self.mode = mode,
-            Action::AutoSave
+            Action::CheckUpdates => self.check_update(true),
+            Action::AutoUpdates
+            | Action::AppAudio
+            | Action::AutoSave
             | Action::Optimize
             | Action::Settings
             | Action::Record(_)
@@ -386,24 +428,30 @@ impl App {
                     self.motion.reset(self.main);
                     self.motion.previous = from;
                     self.motion.play(self.main, Track::Page, 0., 1., 185);
-                } else if matches!(
-                    a,
-                    Action::Startup | Action::Notify | Action::Optimize | Action::AutoSave
-                ) {
-                    let to = if a == Action::AutoSave {
-                        self.prefs.auto_save
-                    } else if a == Action::Optimize {
-                        self.prefs.optimize
-                    } else if a == Action::Startup {
-                        self.prefs.startup
-                    } else {
-                        self.prefs.native
+                } else {
+                    let to = match a {
+                        Action::AutoUpdates => {
+                            self.start_updates();
+                            self.prefs.updates
+                        }
+                        Action::AppAudio => self.prefs.app_audio,
+                        Action::AutoSave => self.prefs.auto_save,
+                        Action::Optimize => self.prefs.optimize,
+                        Action::Startup => self.prefs.startup,
+                        Action::Notify => self.prefs.native,
+                        _ => return,
                     } as u8 as f32;
                     self.motion
                         .play(self.main, Track::Switch(a), 1. - to, to, 160);
                 }
             }
-            Action::Film(_, _) | Action::Full | Action::Region | Action::Picker => self.capture(a),
+            Action::Ocr if self.shot.is_some() => {
+                let pixels = ocr::image_data(&self.shot.as_ref().unwrap().work);
+                self.start_ocr(pixels);
+            }
+            Action::Film(_, _) | Action::Full | Action::Region | Action::Picker | Action::Ocr => {
+                self.capture(a)
+            }
             Action::Format => {
                 self.jpg = !self.jpg;
                 let to = self.jpg as u8 as f32;
@@ -449,12 +497,20 @@ impl App {
                 };
                 self.remember(|style, app| style.stroke(app.size));
             }
+            Action::Outline => {
+                let mut outline = self.outline_style();
+                outline.enabled = !outline.enabled;
+                self.remember(|style, _| style.outline = outline);
+            }
             Action::Color(c) => {
                 self.color = c;
                 self.remember(|style, _| style.ink(c));
                 self.motion.play(self.main, Track::Swatch, 0., 1., 170);
             }
-            Action::Pick(t) => {
+            Action::Pick(t) | Action::ToolChoice(t) => {
+                if let Some(group) = t.group() {
+                    self.variants[group] = t;
+                }
                 self.motion.play(
                     self.main,
                     Track::Tool,
@@ -510,6 +566,9 @@ impl App {
                     match a {
                         Action::Size if m.tool != Tool::Text => m.size = self.size,
                         Action::Size if m.tool == Tool::Text => m.font = self.font,
+                        Action::Outline if !m.tool.effect() => {
+                            m.outline = self.prefs.styles.outline
+                        }
                         Action::Color(_) => m.color = self.color,
                         _ => return,
                     }
@@ -556,23 +615,8 @@ impl App {
                 let (_, _, w, h) = fit((0, 0, 296, 164), s.work.w, s.work.h);
                 let thumb = Canvas::new(w, h);
                 thumb.blit(&s.work, (0, 0, w, h));
-                self.last = Some((path, thumb));
                 self.return_to_tray();
-                self.color_notice = None;
-                self.sequence = self.sequence.wrapping_add(1);
-                self.banner = if self.prefs.native {
-                    notifications::show(
-                        &self.last.as_ref().unwrap().0,
-                        self.main,
-                        self.sequence,
-                        self.copied,
-                    )
-                } else {
-                    None
-                };
-                if self.banner.is_none() {
-                    self.preview(320, 246, 4800)
-                }
+                self.notify_saved(path, thumb, false);
             }
         }
     }
@@ -581,6 +625,18 @@ impl App {
         let k = m.wParam as u16;
         let p = (m.lParam as i16 as i32, (m.lParam >> 16) as i16 as i32);
         let msg = m.message;
+        if hw == self.main && msg == WM_TIMER && m.wParam == ocr::POLL {
+            self.poll_ocr();
+            return;
+        }
+        if hw == self.main && msg == updates::READY {
+            self.finish_update();
+            return;
+        }
+        if hw == self.main && msg == WM_TIMER && m.wParam == updates::CHECK {
+            self.check_update(false);
+            return;
+        }
         if msg == motion::SETTINGS_CHANGED {
             self.motion_settings();
             return;
@@ -605,31 +661,9 @@ impl App {
             self.film_input(m, p);
             return;
         }
-        if hw == self.toast {
-            match msg {
-                WM_MOUSEMOVE if self.color_notice.is_none() => {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                }
-                WM_LBUTTONDOWN => {
-                    self.preview_hide(false);
-                    if self.color_notice.is_none() {
-                        self.act(Action::Open)
-                    }
-                }
-                WM_TIMER if m.wParam == motion::PREVIEW => self.preview_step(false),
-                WM_TIMER | WM_RBUTTONDOWN => self.preview_hide(true),
-                _ => (),
-            }
-            return;
-        }
-        if msg == notifications::OPEN || msg == notifications::FAILED {
+        if msg == notifications::OPEN {
             if self.sequence == m.wParam && self.desktop.is_none() && self.banner.is_some() {
-                if msg == notifications::OPEN {
-                    self.act(Action::Open)
-                } else {
-                    self.color_notice = None;
-                    self.preview(320, 246, 4800)
-                }
+                self.act(Action::Open)
             }
             return;
         }
@@ -641,6 +675,15 @@ impl App {
             return;
         }
         if self.saving.is_some() {
+            return;
+        }
+        if self.ocr_job.is_some() && hw == self.overlay {
+            if msg == WM_KEYDOWN && k == VK_ESCAPE {
+                self.cancel_ocr();
+            }
+            return;
+        }
+        if self.ocr_job.is_some() && msg == WM_HOTKEY {
             return;
         }
         if hw == self.overlay && self.fonts.is_some() {
@@ -693,24 +736,37 @@ impl App {
             }
         }
         if hw == self.overlay {
-            if self.holding
+            if self.holding.is_some()
                 && (msg == WM_LBUTTONUP
                     || msg == WM_TIMER && m.wParam == HOLD
                     || msg == CLOSE
                     || msg == WM_KEYDOWN)
             {
-                self.holding = false;
+                let held = self.holding.take().unwrap();
                 KillTimer(hw, HOLD);
                 if GetCapture() == hw {
                     ReleaseCapture();
+                    if held == Action::Outline && matches!(msg, WM_TIMER | WM_LBUTTONUP) {
+                        if msg == WM_TIMER {
+                            self.open_outline();
+                        } else if self
+                            .buttons
+                            .iter()
+                            .any(|(r, a)| *a == held && inside(*r, p))
+                        {
+                            self.act(held);
+                        }
+                        self.paint(hw);
+                        return;
+                    }
                     if msg == WM_TIMER {
-                        self.flyout = true;
+                        self.flyout = self.tool.group().map(|i| TOOL_PAIRS[i]);
                         self.paint(hw);
                         return;
                     }
                 }
             }
-            if self.flyout
+            if self.flyout.is_some()
                 && matches!(
                     msg,
                     WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | CLOSE | WM_RBUTTONDOWN
@@ -721,12 +777,12 @@ impl App {
                     .iter()
                     .find(|(r, _)| inside(*r, p))
                     .map(|b| b.1);
-                if msg == WM_LBUTTONUP && !matches!(choice, Some(Action::ArrowChoice(_))) {
+                if msg == WM_LBUTTONUP && !matches!(choice, Some(Action::ToolChoice(_))) {
                     return;
                 }
-                self.flyout = false;
+                self.flyout = None;
                 if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP) {
-                    if let Some(a @ Action::ArrowChoice(_)) = choice {
+                    if let Some(a @ Action::ToolChoice(_)) = choice {
                         self.act(a)
                     }
                 }
@@ -749,7 +805,7 @@ impl App {
                     let d = self.desktop.as_ref().unwrap();
                     SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
                     self.bar = (
-                        (p.0 - delta.0).clamp(0, (d.image.w - BAR_W).max(0)),
+                        (p.0 - delta.0).clamp(0, (d.image.w - self.bar_width).max(0)),
                         (p.1 - delta.1).clamp(0, (d.image.h - BAR_H).max(0)),
                     );
                     self.mouse = p;
@@ -806,7 +862,7 @@ impl App {
                         s.active.is_some() && s.edit.index.is_none() && self.tool != Tool::Text
                     }))
             {
-                self.precision_cursor(self.tool == Tool::Pen);
+                self.precision_cursor(self.tool == Tool::Pen || self.tool.brush());
             } else {
                 SetCursor(LoadCursorW(null_mut(), cursor));
             }
@@ -830,6 +886,7 @@ impl App {
             WM_HOTKEY => self.act(match k {
                 2 => Action::Full,
                 4 => Action::Picker,
+                5 => Action::Ocr,
                 _ => Action::Region,
             }),
             WM_KEYDOWN if k == VK_TAB && self.shot.is_some() => {
@@ -850,9 +907,12 @@ impl App {
                         self.moving = Some((p.0 - self.bar.0, p.1 - self.bar.1));
                         SetCapture(hw);
                     } else {
-                        self.act(a);
-                        if matches!(a, Action::Pick(Tool::Arrow | Tool::Step)) {
-                            self.holding = true;
+                        // Delay toggling until release so a hold never flips the outline.
+                        if a != Action::Outline {
+                            self.act(a);
+                        }
+                        if a.has_hold_menu() {
+                            self.holding = Some(a);
                             SetCapture(hw);
                             SetTimer(hw, HOLD, 360, None);
                         }
@@ -886,6 +946,7 @@ impl App {
                                 font: self.font,
                                 pts: vec![pos],
                                 color: self.color,
+                                outline: self.prefs.styles.outline,
                                 size: self.size,
                                 text: if self.tool == Tool::Step {
                                     s.next_step()
@@ -893,6 +954,11 @@ impl App {
                                     vec![]
                                 },
                             });
+                            if self.tool.brush()
+                                || (self.tool == Tool::Pen && self.prefs.styles.outline.enabled)
+                            {
+                                s.edit.brush_base = Some(s.work.crop((0, 0, s.work.w, s.work.h)));
+                            }
                             if self.tool != Tool::Text {
                                 SetCapture(hw);
                             }
@@ -907,7 +973,7 @@ impl App {
                 if GetCapture() == hw {
                     if let Some(s) = &mut self.shot {
                         let pos = s.point(p);
-                        if self.holding {
+                        if self.holding.is_some() {
                             return;
                         }
                         if s.edit.drag.is_some() {
@@ -921,8 +987,11 @@ impl App {
                         }
                         let mut segment = None;
                         if let Some(mark) = &mut s.active {
-                            if mark.tool == Tool::Pen {
-                                segment = Some((*mark.pts.last().unwrap(), mark.size, mark.color));
+                            if mark.tool == Tool::Pen || mark.tool.brush() {
+                                segment = Some((
+                                    *mark.pts.last().unwrap(),
+                                    mark.tool.width(mark.size) + mark.rim(),
+                                ));
                             } else {
                                 mark.pts.truncate(1)
                             }
@@ -936,27 +1005,34 @@ impl App {
                         } else {
                             // A freehand stroke only changes the pixels around its newest segment.
                             // The final stroke is rebuilt from the points on button release.
-                            let (x, y, w, h) = if let Some((prev, size, color)) = segment {
+                            let (x, y, w, h) = if let Some((prev, size)) = segment {
                                 if prev == pos {
                                     return;
                                 }
-                                s.work.stroke(&[prev, pos], color, size);
                                 let (u, v, w, h) = bounds(prev, pos);
                                 let left = (u - size).max(0);
                                 let top = (v - size).max(0);
-                                (
-                                    s.view.0 + left,
-                                    s.view.1 + top,
-                                    (u + w + size + 1).min(s.work.w) - left,
-                                    (v + h + size + 1).min(s.work.h) - top,
-                                )
+                                let width = (u + w + size + 1).min(s.work.w) - left;
+                                let height = (v + h + size + 1).min(s.work.h) - top;
+                                let mark = s.active.as_ref().unwrap();
+                                if let Some(base) = &s.edit.brush_base {
+                                    let region = (left, top, width, height);
+                                    if mark.tool == Tool::Pen {
+                                        mark.preview_pen(&s.work, base, region);
+                                    } else {
+                                        mark.effect_region(&s.work, &s.original, base, region);
+                                    }
+                                } else {
+                                    s.work.stroke(&[prev, pos], mark.color, mark.size);
+                                }
+                                (s.view.0 + left, s.view.1 + top, width, height)
                             } else {
                                 s.render();
                                 s.view
                             };
                             let (bx, by) = self.bar;
                             if self.hide_bar
-                                || bx + BAR_W + PAD <= x
+                                || bx + self.bar_width + PAD <= x
                                 || by + BAR_H + PAD <= y
                                 || bx - PAD >= x + w
                                 || by - PAD >= y + h
@@ -973,6 +1049,7 @@ impl App {
                                     y - s.view.1,
                                     SRCCOPY,
                                 );
+                                s.highlight(dc);
                                 ReleaseDC(hw, dc);
                             } else {
                                 self.paint(hw);
@@ -1120,9 +1197,9 @@ impl App {
             palette: None,
             fonts: None,
             pointers: Default::default(),
-            arrow: Tool::Arrow,
-            holding: false,
-            flyout: false,
+            variants: TOOL_PAIRS.map(|pair| pair[0]),
+            holding: None,
+            flyout: None,
             mode: Mode::Image,
             pending: None,
             controls: null_mut(),
@@ -1134,20 +1211,27 @@ impl App {
             banner: None,
             sequence: 0,
             prefs: settings::Preferences::default(),
+            updates: Default::default(),
             settings: false,
             recording: None,
             main: null_mut(),
             overlay: null_mut(),
-            toast: null_mut(),
-            hot: [true; 4],
+            outline: null_mut(),
+            hot: [true; settings::NAMES.len()],
+            ocr_select: false,
+            ocr_worker: Default::default(),
+            ocr_job: None,
+            #[cfg(test)]
+            ocr_text: None,
             icon: null_mut(),
             in_tray: false,
             bar: (0, 0),
+            bar_width: BAR_W,
             moving: None,
+            targets: Default::default(),
             adjust: None,
             hide_bar: false,
             lens: None,
-            color_notice: None,
             shot: None,
             desktop: None,
             last: None,
@@ -1212,14 +1296,11 @@ fn main() {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         );
         a.overlay = window("Region", WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
-        a.toast = window(
-            "Saved",
-            WS_POPUP,
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
-        );
+        a.outline = recorder::outline_window();
         a.motion_settings();
         a.register_keys();
         a.tray(NIM_ADD, "");
+        a.start_updates();
         SendMessageW(a.main, WM_SETICON, ICON_SMALL as _, a.icon as _);
         SendMessageW(a.main, WM_SETICON, ICON_BIG as _, a.icon as _);
         if a.hot.contains(&false) {
@@ -1237,7 +1318,7 @@ fn main() {
         }
         windows_sys::Win32::System::Com::CoUninitialize();
         a.tray(NIM_DELETE, "");
-        for id in 1..=4 {
+        for id in 1..=a.hot.len() as i32 {
             UnregisterHotKey(a.main, id);
         }
     }
@@ -1263,6 +1344,7 @@ fn render_and_annotate() {
         undo: vec![],
         redo: vec![],
         active: Some(Mark {
+            outline: OutlineStyle::default(),
             font: editor::default_font(),
             tool: Tool::Arrow,
             pts: vec![(400, 140), (300, 200)],
@@ -1309,11 +1391,7 @@ fn window_flow() {
             GetLastError()
         );
         a.overlay = window("Region", WS_POPUP, WS_EX_TOOLWINDOW);
-        a.toast = window(
-            "Saved",
-            WS_POPUP,
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-        );
+        a.outline = recorder::outline_window();
         a.motion_settings();
         println!("Windows animation setting enabled: {}", a.motion.enabled);
         a.motion.enabled = false;
@@ -1325,7 +1403,7 @@ fn window_flow() {
         let frame = Canvas::new(800, 600);
         a.register_keys();
         println!(
-            "Registered keys [legacy region, full, Print, Ctrl Print] {:?}",
+            "Registered keys [legacy region, full, Print, Ctrl Print, Alt Print] {:?}",
             a.hot
         );
         a.tray(NIM_ADD, "");
@@ -1446,7 +1524,7 @@ fn window_flow() {
                 ..Default::default()
             });
         }
-        assert_eq!(a.bar, (8, 202));
+        assert_eq!(a.bar, (8.min(800 - a.bar_width), 202));
         assert_eq!(before, a.shot.as_ref().unwrap().work.rgb());
         assert!(a
             .buttons
@@ -1505,7 +1583,13 @@ fn window_flow() {
         send(&mut a, WM_LBUTTONUP, 450, 90, 0);
         let (bx, by) = a.bar;
         let open = |a: &mut App| {
-            send(a, WM_LBUTTONDOWN, bx + palette::ANCHOR, by + 26, 0);
+            send(
+                a,
+                WM_LBUTTONDOWN,
+                bx + palette::anchor(a.bar_width),
+                by + 26,
+                0,
+            );
             let origin = a.palette.as_ref().unwrap().origin;
             assert!(
                 origin.0 >= 0
@@ -1554,7 +1638,7 @@ fn window_flow() {
             send(a, WM_LBUTTONUP, x, y, 0);
         };
         let open_font = |a: &mut App| {
-            click(a, a.bar.0 + 212, a.bar.1 + 26);
+            click(a, a.bar.0 + FONT_CENTER, a.bar.1 + 26);
             let panel = a.fonts.as_ref().unwrap();
             let (x, y) = panel.origin;
             (x, y, y + panel.height - 34)
@@ -1605,27 +1689,53 @@ fn window_flow() {
         send(&mut a, WM_KEYDOWN, 0, 0, VK_ESCAPE as _);
         assert_eq!(fonts::name(&a.font), "Georgia");
         assert_eq!(a.prefs.styles.faces, ["Georgia", "Segoe UI"]);
-        let (u, v) = a.bar;
-        send(&mut a, WM_LBUTTONDOWN, u + 103, v + 20, 0);
-        send(&mut a, WM_TIMER, 0, 0, HOLD);
-        assert!(a.flyout);
-        let r = a
-            .buttons
-            .iter()
-            .find(|(_, act)| *act == Action::ArrowChoice(Tool::Step))
-            .unwrap()
-            .0;
-        send(&mut a, WM_LBUTTONUP, u + 103, v + 20, 0);
-        send(&mut a, WM_LBUTTONDOWN, r.0 + 10, r.1 + 10, 0);
-        assert!(a.tool == Tool::Step);
+        let button_center = |a: &App, action| {
+            let (x, y, w, h) = a.buttons.iter().find(|(_, act)| *act == action).unwrap().0;
+            (x + w / 2, y + h / 2)
+        };
+        let choose = |a: &mut App, current, next, slide| {
+            a.paint(a.overlay);
+            let (x, y) = button_center(a, Action::Pick(current));
+            send(a, WM_LBUTTONDOWN, x, y, 0);
+            assert!(a.holding.is_some() && a.flyout.is_none());
+            send(a, WM_TIMER, 0, 0, HOLD);
+            assert!(a.flyout.is_some());
+            let (u, v) = button_center(a, Action::ToolChoice(next));
+            if slide {
+                send(a, WM_MOUSEMOVE, u, v, 0);
+                send(a, WM_LBUTTONUP, u, v, 0);
+            } else {
+                send(a, WM_LBUTTONUP, x, y, 0);
+                assert!(a.flyout.is_some());
+                click(a, u, v);
+            }
+            assert!(a.tool == next && a.flyout.is_none() && a.holding.is_none());
+            assert_eq!(button_center(a, Action::Pick(next)), (x, y));
+        };
+        choose(&mut a, Tool::Arrow, Tool::Step, false);
         a.act(Action::Size);
         a.act(Action::Color(0x5974af));
+        let toggle = |a: &mut App| {
+            a.paint(a.overlay);
+            let (x, y, w, h) = a
+                .buttons
+                .iter()
+                .find(|(_, act)| *act == Action::Outline)
+                .unwrap()
+                .0;
+            click(a, x + w / 2, y + h / 2);
+        };
+        assert!(!a.outline_style().enabled);
+        toggle(&mut a);
+        assert!(a.outline_style().enabled);
         for x in [110, 225] {
             send(&mut a, WM_LBUTTONDOWN, x, 155, 0);
             send(&mut a, WM_LBUTTONUP, x, 155, 0);
         }
         let s = a.shot.as_ref().unwrap();
         assert_eq!(s.marks.len(), 4);
+        assert!(!s.marks[0].outline.enabled && !s.marks[1].outline.enabled);
+        assert!(s.marks[2].outline.enabled && s.marks[3].outline.enabled);
         assert_eq!(s.marks[2].text, [49]);
         assert_eq!(s.marks[3].text, [50]);
         assert_ne!(s.work.rgb(), s.original.rgb());
@@ -1653,12 +1763,111 @@ fn window_flow() {
         assert_eq!(restart.prefs.styles, a.prefs.styles);
         assert_eq!(restart.prefs.styles.colors, [0x5974af, COLORS[0], 0x1398af]);
         assert_eq!(restart.prefs.styles.faces, ["Georgia", "Segoe UI"]);
+        assert!(restart.outline_style().enabled);
         assert_eq!(restart.color, 0x5974af);
         assert_eq!(restart.size, 8);
         assert_eq!(fonts::name(&restart.font), "Georgia");
         assert_eq!(restart.font.lfHeight, -48);
         assert_eq!(restart.font.lfWeight, 700);
         assert_eq!(restart.font.lfItalic, 1);
+        settings::clear_test_styles();
+        // Click each real toolbar button, edit across an existing numbered
+        // mark and undo. No effect or selection indicators may reach export.
+        for tool in [Tool::BlurRect, Tool::BlurBrush, Tool::Eraser] {
+            match tool {
+                Tool::BlurRect => choose(&mut a, Tool::Box, tool, true),
+                Tool::BlurBrush => choose(&mut a, Tool::Pen, tool, false),
+                _ => {
+                    let (x, y) = button_center(&a, Action::Pick(tool));
+                    click(&mut a, x, y);
+                }
+            }
+            assert!(a.tool == tool);
+            let (start, end) = if tool == Tool::BlurRect {
+                ((74, 122), (155, 188))
+            } else {
+                ((75, 155), (155, 155))
+            };
+            drag(&mut a, start, end);
+            let s = a.shot.as_ref().unwrap();
+            assert!(s.marks.last().unwrap().tool == tool);
+            assert_ne!(s.work.rgb(), expected);
+            a.act(Action::Undo);
+            assert_eq!(a.shot.as_ref().unwrap().work.rgb(), expected);
+        }
+        assert!(a.variants == [Tool::BlurBrush, Tool::Step, Tool::BlurRect]);
+        let (x, y) = button_center(&a, Action::Pick(Tool::BlurBrush));
+        click(&mut a, x, y);
+        send(&mut a, WM_TIMER, 0, 0, HOLD);
+        assert!(a.tool == Tool::BlurBrush && a.flyout.is_none());
+        choose(&mut a, Tool::BlurRect, Tool::Box, false);
+        choose(&mut a, Tool::BlurBrush, Tool::Pen, true);
+        // A white pen against white paper is visible only with the outline.
+        a.act(Action::Color(WHITE));
+        send(&mut a, WM_LBUTTONDOWN, 62, 295, 0);
+        send(&mut a, WM_MOUSEMOVE, 120, 295, 0);
+        send(&mut a, WM_MOUSEMOVE, 190, 295, 0);
+        let live = a.shot.as_ref().unwrap().work.rgb();
+        assert_ne!(live, expected);
+        send(&mut a, WM_LBUTTONUP, 190, 295, 0);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), live);
+        a.act(Action::Pick(Tool::Select));
+        click(&mut a, 120, 295);
+        toggle(&mut a);
+        assert!(!a.outline_style().enabled);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), expected);
+        a.act(Action::Undo);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), live);
+        a.act(Action::Redo);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), expected);
+        a.act(Action::Undo);
+        // Long press edits just the edge, with live preview and reversible changes.
+        let edit_outline = |a: &mut App| {
+            a.paint(a.overlay);
+            let (x, y) = button_center(a, Action::Outline);
+            let before = a.outline_style();
+            send(a, WM_LBUTTONDOWN, x, y, 0);
+            assert_eq!(a.outline_style(), before);
+            send(a, WM_TIMER, 0, 0, HOLD);
+            send(a, WM_LBUTTONUP, x, y, 0);
+            let panel = a.palette.as_ref().unwrap();
+            assert!(panel.is_outline());
+            (panel.origin.0, panel.origin.1, panel.height())
+        };
+        click(&mut a, 120, 295);
+        let (px, py, h) = edit_outline(&mut a);
+        drag(&mut a, (px + 24, py + h - 73), (px + 264, py + h - 73));
+        assert_eq!(a.outline_style().width, Some(8));
+        for ch in "#9339EF".encode_utf16() {
+            send(&mut a, WM_CHAR, 0, 0, ch as _);
+        }
+        let custom = OutlineStyle {
+            enabled: true,
+            color: Some(0x9339ef),
+            width: Some(8),
+        };
+        assert_eq!(a.outline_style(), custom);
+        assert_eq!(a.color, WHITE);
+        assert_eq!(a.shot.as_ref().unwrap().work.pixel((110, 295)), 0x9339ef);
+        click(&mut a, px + 220, py + h - 34);
+        assert!(a.palette.is_none());
+        let mut restart = App::new();
+        restart.load_preferences();
+        assert_eq!(restart.outline_style(), custom);
+        assert_eq!(restart.color, WHITE);
+        let (px, py, h) = edit_outline(&mut a);
+        click(&mut a, px + 132, py + 24);
+        assert_eq!(a.outline_style().color, None);
+        assert_eq!(a.outline_style().width, Some(8));
+        click(&mut a, px + 244, py + h - 102);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), live);
+        send(&mut a, WM_KEYDOWN, 0, 0, VK_ESCAPE as _);
+        assert_eq!(a.outline_style(), custom);
+        let expected = a.shot.as_ref().unwrap().work.rgb();
+        a.act(Action::Undo);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), live);
+        a.act(Action::Redo);
+        assert_eq!(a.shot.as_ref().unwrap().work.rgb(), expected);
         settings::clear_test_styles();
         a.paint(a.overlay);
         let r = a
@@ -1690,20 +1899,9 @@ fn window_flow() {
         );
         assert_eq!(notifications::saved_title(a.copied), "Copied and saved");
         assert!(a.shot.is_none());
-        assert_ne!(IsWindowVisible(a.toast), 0);
-        assert!(a.motion.preview.is_some());
-        a.preview_step(true);
-        assert!(a.motion.preview.is_none());
+        assert!(a.banner.is_none());
         assert_eq!(IsWindowVisible(a.main), 0);
         assert_eq!(IsWindowVisible(a.overlay), 0);
-        a.input(&MSG {
-            hwnd: a.toast,
-            message: WM_TIMER,
-            ..Default::default()
-        });
-        assert_ne!(IsWindowVisible(a.toast), 0);
-        a.preview_step(true);
-        assert_eq!(IsWindowVisible(a.toast), 0);
         // Quick save must ignore empty drags, bypass the editor, and write the
         // unshaded rectangle through the same encoder without a clipboard copy.
         let image = Canvas::new(800, 600);
@@ -1753,11 +1951,19 @@ fn window_flow() {
         let info = reader.next_frame(&mut pixels).unwrap();
         assert_eq!((info.width, info.height), (130, 85));
         assert_eq!(pixels, expected);
-        a.preview_hide(false);
         if std::env::var_os("SNAPINK_TEST_RECORDER").is_some() {
             a.prefs.root = Some(std::env::current_dir().unwrap().join("target/record-test"));
-            a.begin_film((60, 60, 401, 201), Mode::Video);
+            a.begin_film((60, 60, 401, 201), Mode::Webp, None);
             assert!(a.session.is_some(), "{}", a.status);
+            assert_ne!(IsWindowVisible(a.outline), 0);
+            let mut affinity = 0;
+            assert_ne!(GetWindowDisplayAffinity(a.outline, &mut affinity), 0);
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+            let shape = CreateRectRgn(0, 0, 0, 0);
+            assert_ne!(GetWindowRgn(a.outline, shape), 0);
+            assert_ne!(PtInRegion(shape, 1, 100), 0);
+            assert_eq!(PtInRegion(shape, 100, 100), 0);
+            DeleteObject(shape);
             let bar = Canvas::new(436, 56);
             a.session.as_ref().unwrap().draw(&bar);
             println!(
@@ -1790,6 +1996,7 @@ fn window_flow() {
                     ..Default::default()
                 });
                 poll(&mut a);
+                assert_eq!(IsWindowVisible(a.outline) != 0, level > 0);
                 if level > 0 {
                     assert_eq!(a.meter, level)
                 }
@@ -1805,15 +2012,14 @@ fn window_flow() {
             assert_eq!(a.meter, 255);
             assert_eq!(IsWindowVisible(a.controls), 0);
             let path = &a.last.as_ref().unwrap().0;
-            assert!(path.extension().unwrap() == "mp4", "{}", a.status);
+            assert!(path.extension().unwrap() == "webp", "{}", a.status);
             println!("{}", path.display());
-            a.preview_hide(false);
         }
         a.tray(NIM_DELETE, "");
-        for id in 1..=4 {
+        for id in 1..=a.hot.len() as i32 {
             UnregisterHotKey(a.main, id);
         }
-        for h in [a.controls, a.overlay, a.toast, a.main] {
+        for h in [a.controls, a.overlay, a.outline, a.main] {
             DestroyWindow(h);
         }
     }

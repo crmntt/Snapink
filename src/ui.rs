@@ -9,8 +9,30 @@ const MINT: u32 = 0x66e2ba;
 const LILAC: u32 = 0xc0afff;
 const VIOLET: u32 = 0x7350ee;
 const TEXT: u32 = 0xf6f6fc;
-pub const BAR_W: i32 = 792;
-pub const GROUPS: [(i32, i32); 3] = [(0, 288), (298, 196), (504, 288)];
+pub const BAR_W: i32 = 904;
+const COMPACT_W: i32 = 758;
+pub const FONT_CENTER: i32 = 246;
+const COLOR_DIVIDER: i32 = 376;
+pub const OUTLINE_CENTER: i32 = 356;
+// Keep the outline control and full color picker at every toolbar width.
+const PALETTES: [(i32, &[usize]); 4] = [
+    (BAR_W, &[0, 1, 2, 3, 4, 5]),
+    (BAR_W - 52, &[0, 2, 3, 5]),
+    (BAR_W - 104, &[0, 5]),
+    (COMPACT_W, &[]),
+];
+fn palette_layout(available: i32) -> (i32, &'static [usize]) {
+    PALETTES
+        .into_iter()
+        .find(|(w, _)| *w <= available)
+        .unwrap_or((COMPACT_W, &[]))
+}
+pub fn toolbar_width(available: i32) -> i32 {
+    palette_layout(available).0
+}
+pub fn groups(width: i32) -> [(i32, i32); 3] {
+    [(0, 324), (334, width - 666), (width - 322, 322)]
+}
 pub const BAR_H: i32 = 52;
 pub const LENS_W: i32 = 252;
 pub const LENS_H: i32 = 108;
@@ -18,8 +40,13 @@ pub const LENS_H: i32 = 108;
 #[derive(Clone, Copy)]
 pub(super) enum Glyph {
     Cursor,
+    Outline,
+    Eraser,
+    BlurRect,
+    BlurBrush,
     Step,
     Region,
+    ScanText,
     Monitor,
     Picker,
     Folder,
@@ -63,6 +90,64 @@ impl Canvas {
             )
         };
         match g {
+            Outline => {
+                self.panel((x + 2, y + 2, 20, 20), col, 10);
+                self.panel((x + 4, y + 4, 16, 16), 0x161720, 8);
+                self.panel((x + 7, y + 7, 10, 10), col, 5);
+            }
+            Eraser => {
+                path(&[
+                    (3, 14),
+                    (14, 3),
+                    (22, 11),
+                    (12, 21),
+                    (9, 21),
+                    (3, 15),
+                    (3, 14),
+                ]);
+                path(&[(8, 9), (16, 17)]);
+                path(&[(11, 21), (22, 21)]);
+            }
+            BlurRect => {
+                for (u, v, dx, dy) in [
+                    (3, 4, 1, 1),
+                    (21, 4, -1, 1),
+                    (3, 20, 1, -1),
+                    (21, 20, -1, -1),
+                ] {
+                    path(&[(u + 4 * dx, v), (u, v), (u, v + 4 * dy)]);
+                }
+                for j in 0..3 {
+                    for i in 0..3 {
+                        self.panel(
+                            (x + 6 + i * 4, y + 6 + j * 4, 3, 3),
+                            if (i + j) % 2 == 0 {
+                                col
+                            } else {
+                                tint(0x161720, col, 0.45)
+                            },
+                            1,
+                        );
+                    }
+                }
+            }
+            BlurBrush => {
+                path(&[
+                    (12, 2),
+                    (5, 12),
+                    (5, 16),
+                    (7, 20),
+                    (11, 22),
+                    (14, 22),
+                    (18, 19),
+                    (19, 16),
+                    (19, 12),
+                    (12, 2),
+                ]);
+                for (u, v) in [(10, 12), (14, 12), (10, 16), (14, 16)] {
+                    self.panel((x + u - 1, y + v - 1, 2, 2), col, 1);
+                }
+            }
             Cursor => unsafe {
                 let brush = CreateSolidBrush(col.swap_bytes() >> 8);
                 let old = SelectObject(self.dc, brush);
@@ -78,7 +163,7 @@ impl Canvas {
                 self.panel((x + 2, y + 2, 20, 20), col, 10);
                 self.label((x + 2, y + 1, 20, 21), "1", 14, 0x181924, true, true)
             }
-            Region => {
+            Region | ScanText => {
                 for (u, v, dx, dy) in [
                     (2, 3, 1, 1),
                     (22, 3, -1, 1),
@@ -87,8 +172,14 @@ impl Canvas {
                 ] {
                     path(&[(u + dx * 5, v), (u, v), (u, v + dy * 5)]);
                 }
-                path(&[(10, 12), (14, 12)]);
-                path(&[(12, 10), (12, 14)]);
+                if matches!(g, ScanText) {
+                    path(&[(8, 8), (16, 8)]);
+                    path(&[(12, 8), (12, 16)]);
+                    path(&[(10, 16), (14, 16)]);
+                } else {
+                    path(&[(10, 12), (14, 12)]);
+                    path(&[(12, 10), (12, 14)]);
+                }
             }
             Monitor => {
                 path(&[
@@ -294,6 +385,15 @@ impl App {
                 "Settings",
             );
             c.label((54, 0, 210, 50), "Snapink", 26, TEXT, true, false);
+            if self.updates.available.is_some() {
+                self.setting_button(
+                    c,
+                    (x, y),
+                    (w - 430, 6, 140, 40),
+                    Action::CheckUpdates,
+                    &self.updates.button(),
+                );
+            }
             if self.in_tray {
                 c.panel((w - 270, 22, 8, 8), MINT, 4);
                 c.label(
@@ -306,11 +406,12 @@ impl App {
                 );
             }
             c.panel((0, 72, w, 1), EDGE, 0);
-            c.card((0, 98, 316, 42), INK, EDGE, 12);
+            c.card((0, 98, 414, 42), INK, EDGE, 12);
             for (mode, label, r) in [
                 (Mode::Image, "Screenshot", (4, 102, 123, 34)),
                 (Mode::Gif, "GIF", (129, 102, 78, 34)),
-                (Mode::Video, "MP4 video", (209, 102, 103, 34)),
+                (Mode::Webp, "WebP", (209, 102, 96, 34)),
+                (Mode::Video, "MP4 video", (307, 102, 103, 34)),
             ] {
                 let hit = offset(r, (x, y));
                 self.buttons.push((hit, Action::Mode(mode)));
@@ -360,13 +461,35 @@ impl App {
                         true,
                     )
                 }
+            } else if self.mode == Mode::Video {
+                let r = (w - 163, 98, 163, 42);
+                let hit = offset(r, (x, y));
+                self.buttons.push((hit, Action::AppAudio));
+                let on = self.prefs.app_audio;
+                let slide = self
+                    .motion
+                    .value(Track::Switch(Action::AppAudio), on as u8 as f32);
+                c.label((w - 235, 98, 66, 42), "24 fps", 15, SUB, false, false);
+                c.card(
+                    (w - 163, 98, 163, 42),
+                    if inside(hit, self.mouse) { LIFT } else { INK },
+                    EDGE,
+                    11,
+                );
+                c.label((w - 151, 98, 94, 42), "App audio", 15, TEXT, true, true);
+                c.panel((w - 53, 108, 40, 22), tint(0x545664, VIOLET, slide), 11);
+                c.panel(
+                    (w - 50 + (18. * slide).round() as i32, 111, 16, 16),
+                    WHITE,
+                    8,
+                );
             } else {
                 c.label(
                     (w - 243, 98, 243, 42),
                     if self.mode == Mode::Gif {
                         "Animated GIF   ·   12 fps"
                     } else {
-                        "MP4   ·   24 fps   ·   No audio"
+                        "Animated WebP   ·   12 fps"
                     },
                     15,
                     SUB,
@@ -445,7 +568,9 @@ impl App {
                     c.label(
                         (u + 22, 272, width - 28, 30),
                         if i == 0 {
-                            "Drag an area to start"
+                            "Click a window or drag an area"
+                        } else if self.mode == Mode::Video && self.prefs.app_audio {
+                            "Audio from the focused app"
                         } else {
                             "Record all displays"
                         },
@@ -570,34 +695,58 @@ fn offset((x, y, w, h): Box4, p: Pt) -> Box4 {
     (x + p.0, y + p.1, w, h)
 }
 
+impl Tool {
+    fn icon_label(self) -> (Glyph, &'static str) {
+        match self {
+            Self::Pen => (Pen, "Pen"),
+            Self::BlurBrush => (BlurBrush, "Blur brush"),
+            Self::Box => (Box, "Rectangle"),
+            Self::BlurRect => (BlurRect, "Blur rectangle"),
+            Self::Arrow => (Arrow, "Arrow"),
+            Self::Step => (Step, "Step"),
+            Self::Text => (Text, "Text"),
+            Self::Select => (Cursor, "Select"),
+            Self::Eraser => (Eraser, "Eraser"),
+        }
+    }
+}
 impl App {
     pub fn over_toolbar(&self, p: Pt) -> bool {
-        GROUPS
+        groups(self.bar_width)
             .iter()
             .any(|&(left, width)| inside((self.bar.0 + left, self.bar.1, width, BAR_H), p))
     }
 
-    pub fn arrow_menu(&mut self, origin: Pt) -> Canvas {
-        let menu = Canvas::new(184, 44);
-        menu.ui((0, 0, 184, 44), 3, |c| {
-            c.panel((0, 0, 184, 44), 0x161720, 0);
-            for (x, tool, label, glyph) in [
-                (5, Tool::Arrow, "Arrow", Arrow),
-                (95, Tool::Step, "Step", Step),
-            ] {
-                let r = (x, 5, 84, 34);
+    pub unsafe fn tool_menu(&mut self, pair: [Tool; 2]) -> Option<(Canvas, Pt)> {
+        let widths = pair.map(|tool| match tool {
+            Tool::BlurRect => 140,
+            Tool::BlurBrush | Tool::Box => 114,
+            _ => 84,
+        });
+        let width = widths[0] + widths[1] + 16;
+        let center = motion::tool_x(pair[0]) as i32 + 16;
+        let (x, y, _, _) = self.popup_area(center, width, 44, 44)?;
+        let origin = (x, y);
+        let menu = Canvas::new(width, 44);
+        menu.ui((0, 0, width, 44), 3, |c| {
+            c.panel((0, 0, width, 44), 0x161720, 0);
+            let mut x = 5;
+            for (tool, w) in pair.into_iter().zip(widths) {
+                let (glyph, label) = tool.icon_label();
+                let r = (x, 5, w, 34);
                 let rect = offset(r, origin);
-                self.buttons.push((rect, Action::ArrowChoice(tool)));
+                self.buttons.push((rect, Action::ToolChoice(tool)));
                 if inside(rect, self.mouse) {
                     c.panel(r, 0x363947, 10)
-                } else if tool == self.arrow {
+                } else if tool == self.tool {
                     c.panel(r, 0x40345f, 10)
                 }
                 c.glyph(glyph, x + 6, 10, TEXT);
-                c.label((x + 31, 5, 49, 34), label, 14, TEXT, true, true);
+                c.label((x + 31, 5, w - 35, 34), label, 14, TEXT, true, true);
+                x += w + 6;
             }
         });
-        menu
+        Some((menu, origin))
     }
     pub fn toolbar(&mut self, out: &Canvas) -> Option<(i32, String)> {
         let s = self.shot.as_ref().unwrap();
@@ -611,83 +760,118 @@ impl App {
             };
         self.buttons.clear();
         let mut tip = None;
-        out.ui((0, 0, BAR_W, BAR_H), 3, |c| {
-            c.panel((0, 0, BAR_W, BAR_H), 0x161720, 0);
+        let actions = out.w - 322;
+        let wheel_x = palette::anchor(out.w);
+        let [pen, arrow, rectangle] = self.variants;
+        let button = |tool: Tool, help| {
+            (
+                motion::tool_x(tool) as i32,
+                32,
+                Action::Pick(tool),
+                tool.icon_label().0,
+                help,
+            )
+        };
+        let outlined =
+            self.outline_style().enabled || self.palette.as_ref().is_some_and(|p| p.is_outline());
+        let presets = palette_layout(out.w).1;
+        out.ui((0, 0, out.w, BAR_H), 3, |c| {
+            c.panel((0, 0, out.w, BAR_H), 0x161720, 0);
             let marker = self.motion.value(Track::Tool, motion::tool_x(self.tool));
             c.panel((marker.round() as i32, 10, 32, 32), 0x40345f, 10);
             for (x, w, a, g, help) in [
                 (3, 22, Action::Move, Grip, "Move toolbar   ·   Tab to hide"),
-                (
-                    26,
-                    32,
-                    Action::Pick(Tool::Select),
-                    Cursor,
+                button(
+                    Tool::Select,
                     "Select   ·   Drag empty space to move the area",
                 ),
+                button(pen, ""),
+                button(arrow, ""),
+                button(rectangle, ""),
+                button(Tool::Text, "Text   ·   Click to type"),
+                button(Tool::Eraser, "Eraser   ·   Restore original pixels"),
                 (
-                    60,
+                    FONT_CENTER - 16,
                     32,
-                    Action::Pick(Tool::Pen),
-                    Pen,
-                    "Pen   ·   Drag to draw",
-                ),
-                (
-                    94,
-                    32,
-                    Action::Pick(self.arrow),
-                    if self.arrow == Tool::Step {
-                        Step
-                    } else {
-                        Arrow
-                    },
-                    if self.arrow == Tool::Step {
-                        "Step   ·   Hold for Arrow"
-                    } else {
-                        "Arrow   ·   Hold for Step"
-                    },
-                ),
-                (
-                    128,
-                    32,
-                    Action::Pick(Tool::Box),
-                    Box,
-                    "Rectangle   ·   Drag to outline",
-                ),
-                (
-                    162,
-                    32,
-                    Action::Pick(Tool::Text),
-                    Text,
-                    "Text   ·   Click to type",
-                ),
-                (196, 32, Action::Font, Grip, "Choose font, style and size"),
-                (232, 50, Action::Size, Grip, "Change stroke or text size"),
-                (
-                    palette::ANCHOR - 13,
-                    26,
-                    Action::Custom,
+                    Action::Font,
                     Grip,
-                    "Choose any color",
+                    "Choose font, style and size",
                 ),
                 (
-                    510,
+                    268,
+                    50,
+                    Action::Size,
+                    Grip,
+                    "Change brush, blur or text size",
+                ),
+                (
+                    OUTLINE_CENTER - 16,
+                    32,
+                    Action::Outline,
+                    Outline,
+                    if outlined {
+                        "Outline on   ·   Hold for color and thickness"
+                    } else {
+                        "Outline off   ·   Hold for color and thickness"
+                    },
+                ),
+                (wheel_x - 13, 26, Action::Custom, Grip, "Choose any color"),
+                (
+                    actions + 6,
                     30,
                     Action::Reselect,
                     Region,
                     "Reselect area   ·   Ctrl + R     |     Move   ·   Space + drag",
                 ),
-                (542, 30, Action::Undo, Undo, "Undo   ·   Ctrl + Z"),
-                (573, 30, Action::Redo, Redo, "Redo   ·   Ctrl + Y"),
-                (607, 50, Action::Format, Switch, "Switch PNG / JPG"),
-                (658, 32, Action::Copy, Copy, "Copy and save   ·   Ctrl + C"),
-                (693, 60, Action::Save, Save, "Save   ·   Ctrl + S"),
-                (756, 30, Action::Home, Close, "Cancel capture   ·   Esc"),
+                (actions + 38, 30, Action::Undo, Undo, "Undo   ·   Ctrl + Z"),
+                (actions + 69, 30, Action::Redo, Redo, "Redo   ·   Ctrl + Y"),
+                (
+                    actions + 103,
+                    50,
+                    Action::Format,
+                    Switch,
+                    "Switch PNG / JPG",
+                ),
+                (
+                    actions + 154,
+                    32,
+                    Action::Ocr,
+                    ScanText,
+                    "Copy text   ·   OCR",
+                ),
+                (
+                    actions + 188,
+                    32,
+                    Action::Copy,
+                    Copy,
+                    "Copy and save   ·   Ctrl + C",
+                ),
+                (actions + 223, 60, Action::Save, Save, "Save   ·   Ctrl + S"),
+                (
+                    actions + 286,
+                    30,
+                    Action::Home,
+                    Close,
+                    "Cancel capture   ·   Esc",
+                ),
             ] {
                 let r = (x, 10, w, 32);
                 self.buttons.push((offset(r, origin), a));
                 let hover = !popup && inside(r, mouse);
                 if hover {
-                    tip = Some((x + w / 2, help.to_string()))
+                    let hint = match a {
+                        Action::Pick(t) if t.group().is_some() => {
+                            let [first, second] = TOOL_PAIRS[t.group().unwrap()];
+                            let other = if t == first { second } else { first };
+                            format!(
+                                "{}   ·   Hold for {}",
+                                t.icon_label().1,
+                                other.icon_label().1
+                            )
+                        }
+                        _ => help.to_string(),
+                    };
+                    tip = Some((x + w / 2, hint))
                 }
                 let disabled = match a {
                     Action::Undo => s.undo.is_empty() && s.active.is_none(),
@@ -705,6 +889,8 @@ impl App {
                     0x686b7d
                 } else if matches!(a, Action::Pick(_)) {
                     tint(TEXT, LILAC, near)
+                } else if a == Action::Outline && outlined {
+                    LILAC
                 } else if hover && a == Action::Home {
                     0xff9aab
                 } else if a == Action::Move && !hover {
@@ -712,7 +898,9 @@ impl App {
                 } else {
                     TEXT
                 };
-                if a == Action::Font && self.fonts.is_some() {
+                if a == Action::Outline && outlined {
+                    c.panel(r, tint(0x40345f, 0x514378, over), 10)
+                } else if a == Action::Font && self.fonts.is_some() {
                     c.panel(r, 0x40345f, 10)
                 } else if a == Action::Save {
                     c.panel(r, tint(VIOLET, 0x8865ff, over), 11)
@@ -734,7 +922,7 @@ impl App {
                 match a {
                     Action::Font => c.label(r, "Aa", 17, fg, true, true),
                     Action::Custom => (),
-                    Action::Pick(Tool::Arrow | Tool::Step) => {
+                    _ if a.has_hold_menu() => {
                         c.glyph(g, x + 3, 13, fg);
                         c.line(
                             &[(x + 25, 39), (x + 29, 39), (x + 29, 35), (x + 25, 39)],
@@ -745,16 +933,21 @@ impl App {
                     Action::Size => {
                         let text = self.tool == Tool::Text
                             || s.active.as_ref().is_some_and(|m| m.tool == Tool::Text);
+                        let tool = s.active.as_ref().map_or(self.tool, |m| m.tool);
                         let n = if text {
                             self.font.lfHeight.abs()
                         } else {
-                            self.size
+                            tool.width(self.size)
                         };
-                        if !text {
+                        if !text && !tool.brush() {
                             c.panel((x + 9 - n / 2, 26 - n / 2, n, n), TEXT, n / 2);
                         }
                         c.label(
-                            if text { r } else { (x + 15, 10, 35, 32) },
+                            if text || tool.brush() {
+                                r
+                            } else {
+                                (x + 15, 10, 35, 32)
+                            },
                             &format!("{n} px"),
                             13,
                             TEXT,
@@ -788,12 +981,13 @@ impl App {
                     _ => c.glyph(g, x + w / 2 - 12, 14, fg),
                 }
             }
-            for x in [229, 604] {
+            for x in [264, COLOR_DIVIDER, actions + 100] {
                 c.panel((x, 16, 1, 20), 0x42434e, 0)
             }
         });
-        for (i, &col) in COLORS.iter().enumerate() {
-            let x = 318 + i as i32 * 26;
+        for (slot, &i) in presets.iter().enumerate() {
+            let col = COLORS[i];
+            let x = wheel_x - (presets.len() - slot) as i32 * 26;
             let r = (x - 13, 10, 26, 32);
             self.buttons.push((offset(r, origin), Action::Color(col)));
             let hover = !popup && inside(r, mouse);
@@ -838,67 +1032,17 @@ impl App {
                 );
             }
         }
-        let wheel = palette::wheel(self.color);
-        out.blit(&wheel, (palette::ANCHOR - 12, 14, 24, 24));
-        if self.moving.is_some() || self.flyout || popup {
+        let wheel = palette::wheel(self.color, presets.iter().any(|&i| COLORS[i] == self.color));
+        out.blit(&wheel, (wheel_x - 12, 14, 24, 24));
+        if self.moving.is_some() || self.flyout.is_some() || popup {
             None
         } else if !self.status.is_empty() {
-            Some((BAR_W / 2, self.status.clone()))
+            Some((out.w / 2, self.status.clone()))
         } else if tip.is_none() && self.tool == Tool::Text && s.active.is_none() {
             Some((174, "Click to type   ·   Enter to finish".into()))
         } else {
             tip
         }
-    }
-
-    pub fn notice(&self, out: &Canvas) {
-        let (w, h) = (out.w, out.h);
-        out.ui((0, 0, w, h), 2, |c| {
-            c.panel((0, 0, w, h), INK, 0);
-            c.card((0, 0, w, h), INK, 0x525462, 14);
-            if let Some(col) = self.color_notice {
-                c.card((14, 12, 42, 42), col, 0x777888, 10);
-                c.label((70, 7, 144, 22), "Color copied", 13, SUB, false, false);
-                c.label(
-                    (70, 27, 150, 31),
-                    &format!("#{col:06X}"),
-                    19,
-                    TEXT,
-                    true,
-                    false,
-                );
-                c.glyph(Check, w - 42, 21, MINT)
-            } else if let Some((path, t)) = &self.last {
-                c.panel((12, 12, w - 24, h - 85), BG, 10);
-                c.blit(t, fit((14, 14, w - 28, h - 89), t.w, t.h));
-                c.panel((16, h - 52, 32, 32), 0x1d3e39, 16);
-                c.glyph(Check, 20, h - 48, MINT);
-                c.label(
-                    (60, h - 62, w - 110, 26),
-                    if matches!(
-                        path.extension().and_then(|e| e.to_str()),
-                        Some("gif" | "mp4")
-                    ) {
-                        "Recording saved"
-                    } else {
-                        notifications::saved_title(self.copied)
-                    },
-                    14,
-                    MINT,
-                    true,
-                    false,
-                );
-                c.label(
-                    (60, h - 40, w - 110, 28),
-                    &path.file_name().unwrap().to_string_lossy(),
-                    16,
-                    TEXT,
-                    true,
-                    false,
-                );
-                c.glyph(Launch, w - 42, h - 48, SUB)
-            }
-        });
     }
 }
 impl Canvas {
@@ -913,13 +1057,15 @@ impl Canvas {
         });
         self.fade(&chip, p, (0, width), 12, opacity);
     }
-    pub fn selection_hint(&self, auto_save: bool) {
+    pub fn selection_hint(&self, auto_save: bool, ocr: bool) {
         self.ui((0, 0, 300, 44), 3, |c| {
             c.panel((0, 0, 300, 44), INK, 0);
-            c.glyph(Region, 16, 10, LILAC);
+            c.glyph(if ocr { ScanText } else { Region }, 16, 10, LILAC);
             c.label(
                 (52, 0, 126, 44),
-                if auto_save {
+                if ocr {
+                    "Drag to copy text"
+                } else if auto_save {
                     "Drag to save"
                 } else {
                     "Drag to select"
@@ -975,10 +1121,30 @@ fn ui_states() {
     app.in_tray = true;
     let home = Canvas::new(832, 480);
     app.layout(&home);
-    for mode in [Mode::Gif, Mode::Video] {
+    for mode in [Mode::Gif, Mode::Webp, Mode::Video] {
         app.mode = mode;
+        app.prefs.app_audio = true;
         let recording = Canvas::new(831, 480);
         app.layout(&recording);
+        assert_eq!(
+            app.buttons.iter().any(|(_, a)| *a == Action::AppAudio),
+            mode == Mode::Video
+        );
+        if mode == Mode::Video {
+            println!(
+                "{}",
+                output::save(
+                    &PathBuf::from("target"),
+                    "app-audio",
+                    false,
+                    831,
+                    480,
+                    &recording.rgb()
+                )
+                .unwrap()
+                .display()
+            );
+        }
         for full in [true, false] {
             assert!(app
                 .buttons
@@ -987,22 +1153,16 @@ fn ui_states() {
         }
     }
     app.mode = Mode::Image;
-    let mut tray = Canvas::new(BAR_W + 64, 400);
+    let mut tray = Canvas::new(BAR_W + 64, 260);
     tray.panel((0, 0, tray.w, tray.h), 0x30313a, 0);
     let hint = Canvas::new(300, 44);
-    hint.selection_hint(false);
+    hint.selection_hint(false, false);
     let lens = Canvas::new(LENS_W, LENS_H);
     let point = (162, 203);
     lens.magnifier(&home, point, "Click to copy");
-    let notice = Canvas::new(256, 66);
-    app.color_notice = Some(home.pixel(point));
-    app.notice(&notice);
-    app.color_notice = None;
     let thumb = Canvas::new(296, 164);
     thumb.blit(&home, fit((0, 0, 296, 164), home.w, home.h));
     app.last = Some((PathBuf::from("Snapink.png"), thumb));
-    let preview = Canvas::new(320, 246);
-    app.notice(&preview);
     let work = Canvas::new(800, 500);
     app.shot = Some(Shot {
         original: work.crop((0, 0, 800, 500)),
@@ -1015,26 +1175,52 @@ fn ui_states() {
         active: None,
         view: (0, 0, 800, 500),
     });
-    let toolbar = Canvas::new(BAR_W, BAR_H);
-    app.toolbar(&toolbar);
-    for (i, (r, _)) in app.buttons.iter().enumerate() {
-        assert!(r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= BAR_W && r.1 + r.3 <= BAR_H);
-        assert!(GROUPS
+    for (bar_width, presets) in PALETTES.into_iter().rev() {
+        let toolbar = Canvas::new(bar_width, BAR_H);
+        app.toolbar(&toolbar);
+        assert_eq!(
+            app.buttons
+                .iter()
+                .filter(|(_, a)| matches!(a, Action::Color(_)))
+                .count(),
+            presets.len()
+        );
+        assert!(app
+            .buttons
             .iter()
-            .any(|&(left, width)| r.0 >= left && r.0 + r.2 <= left + width));
-        assert_eq!(r.1 * 2 + r.3, BAR_H);
-        for (q, _) in &app.buttons[..i] {
-            assert!(q.0 + q.2 <= r.0 || r.0 + r.2 <= q.0 || q.1 + q.3 <= r.1 || r.1 + r.3 <= q.1)
+            .any(|(r, a)| *a == Action::Outline && r.0 + r.2 < COLOR_DIVIDER));
+        assert!(app
+            .buttons
+            .iter()
+            .filter(|(_, a)| matches!(a, Action::Color(_) | Action::Custom))
+            .all(|(r, _)| r.0 > COLOR_DIVIDER));
+        let left = |action| app.buttons.iter().find(|(_, a)| *a == action).unwrap().0 .0;
+        assert_eq!(left(Action::Font) - left(Action::Pick(Tool::Eraser)), 34);
+        assert!(!app
+            .buttons
+            .iter()
+            .any(|(_, a)| matches!(a, Action::Pick(Tool::BlurBrush | Tool::BlurRect))));
+        for (i, (r, _)) in app.buttons.iter().enumerate() {
+            assert!(r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= bar_width && r.1 + r.3 <= BAR_H);
+            assert!(groups(bar_width)
+                .iter()
+                .any(|&(left, width)| r.0 >= left && r.0 + r.2 <= left + width));
+            assert_eq!(r.1 * 2 + r.3, BAR_H);
+            for (q, _) in &app.buttons[..i] {
+                assert!(
+                    q.0 + q.2 <= r.0 || r.0 + r.2 <= q.0 || q.1 + q.3 <= r.1 || r.1 + r.3 <= q.1
+                )
+            }
+        }
+
+        if bar_width == BAR_W {
+            for (left, width) in groups(BAR_W) {
+                tray.float(&toolbar, (32 + left, 26), (left, width), 17)
+            }
         }
     }
-
-    for (left, width) in GROUPS {
-        tray.float(&toolbar, (32 + left, 26), (left, width), 17)
-    }
-    tray.float(&hint, (399, 180), (0, 300), 20);
-    tray.float(&preview, (54, 112), (0, 320), 14);
-    tray.float(&lens, (468, 244), (0, LENS_W), 14);
-    tray.float(&notice, (440, 96), (0, 256), 14);
+    tray.float(&hint, (50, 150), (0, 300), 20);
+    tray.float(&lens, (468, 120), (0, LENS_W), 14);
     let dir = PathBuf::from("target");
     println!(
         "{}",
@@ -1107,6 +1293,42 @@ impl App {
         let left = w / 2 + 16;
         let right = left + 16;
         c.label((0, 0, 240, 52), "Settings", 27, TEXT, true, false);
+        c.label(
+            (122, 2, 120, 50),
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            14,
+            SUB,
+            false,
+            false,
+        );
+        let updates = (w - 472, 5, 210, 40);
+        let hit = offset(updates, o);
+        self.buttons.push((hit, Action::AutoUpdates));
+        let slide = self.motion.value(
+            Track::Switch(Action::AutoUpdates),
+            self.prefs.updates as u8 as f32,
+        );
+        c.label(
+            (w - 464, 5, 147, 40),
+            "Auto-check updates",
+            15,
+            if inside(hit, self.mouse) { LILAC } else { SUB },
+            true,
+            false,
+        );
+        c.panel((w - 314, 13, 44, 24), tint(0x545664, VIOLET, slide), 12);
+        c.panel(
+            (w - 311 + (slide * 20.).round() as i32, 16, 18, 18),
+            WHITE,
+            9,
+        );
+        self.setting_button(
+            c,
+            o,
+            (w - 255, 5, 130, 40),
+            Action::CheckUpdates,
+            &self.updates.button(),
+        );
         self.setting_button(c, o, (w - 112, 5, 112, 40), Action::Settings, "Done");
         c.card((0, 72, left, 248 + extra), INK, EDGE, 16);
         c.label(
@@ -1117,15 +1339,15 @@ impl App {
             true,
             false,
         );
-        for (j, i) in [2, 1, 3, 0].into_iter().enumerate() {
-            let y = 125 + j as i32 * 46 + (2 * j as i32 + 1) * extra / 8;
-            c.label((20, y, 138, 36), settings::NAMES[i], 15, SUB, false, false);
+        for (j, i) in [2, 1, 3, 4, 0].into_iter().enumerate() {
+            let y = 121 + j as i32 * 38 + (2 * j as i32 + 1) * extra / 10;
+            c.label((20, y, 138, 32), settings::NAMES[i], 15, SUB, false, false);
             let label = if self.recording == Some(i) {
                 "Press keys…".into()
             } else {
                 self.prefs.keys[i].label()
             };
-            self.setting_button(c, o, (left - 215, y, 195, 36), Action::Record(i), &label);
+            self.setting_button(c, o, (left - 215, y, 195, 32), Action::Record(i), &label);
         }
         c.card((right, 72, w - right, 248 + extra), INK, EDGE, 16);
         c.label(
@@ -1147,7 +1369,7 @@ impl App {
                 Action::Optimize,
                 self.prefs.optimize,
                 "Always optimize",
-                "Compress images, GIFs and videos.",
+                "Compress images and recordings.",
             ),
             (
                 Action::Startup,
@@ -1159,11 +1381,7 @@ impl App {
                 Action::Notify,
                 self.prefs.native,
                 "Windows notifications",
-                if self.prefs.native {
-                    "Show the screenshot in a Windows banner."
-                } else {
-                    "Use Snapink’s corner preview instead."
-                },
+                "Show captures and colors in Windows.",
             ),
         ]
         .into_iter()
@@ -1240,6 +1458,10 @@ impl App {
             &self.status
         } else if self.recording.is_some() {
             "Press a shortcut, or press Esc to cancel."
+        } else if self.updates.available.is_some() {
+            "A new version is available. Choose View to open GitHub Releases."
+        } else if !self.updates.message.is_empty() {
+            &self.updates.message
         } else {
             "Click a shortcut to change it. Changes save automatically."
         };
@@ -1289,7 +1511,7 @@ fn settings_page() {
     app.prefs.auto_save = true;
     let page = Canvas::new(832, 480);
     app.layout(&page);
-    assert_eq!(app.buttons.len(), 10);
+    assert_eq!(app.buttons.len(), 13);
     println!(
         "{}",
         output::save(

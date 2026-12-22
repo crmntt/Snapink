@@ -571,7 +571,8 @@ impl Picker {
 impl App {
     pub unsafe fn open_fonts(&mut self) {
         let Some(s) = &self.shot else { return };
-        let Some((x, y, _, h)) = self.popup_area(212, WIDTH, BASE + ROW, BASE + 6 * ROW) else {
+        let Some((x, y, _, h)) = self.popup_area(FONT_CENTER, WIDTH, BASE + ROW, BASE + 6 * ROW)
+        else {
             return;
         };
         let rows = ((h - BASE) / ROW).clamp(1, 6);
@@ -882,6 +883,7 @@ mod tests {
             font: app.font,
             tool: Tool::Text,
             pts: vec![(518, 186)],
+            outline: OutlineStyle::default(),
             color: 0x7254e6,
             size: 4,
             text: "Snapink".encode_utf16().collect(),
@@ -911,7 +913,7 @@ mod tests {
             .unwrap()
             .display()
         );
-        for bar in [(0, 0), (w - BAR_W, h - BAR_H), (30, 220)] {
+        for bar in [(0, 0), (w - app.bar_width, h - BAR_H), (30, 220)] {
             app.bar = bar;
             unsafe {
                 app.open_fonts();

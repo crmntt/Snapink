@@ -21,20 +21,23 @@ const ABORT: u8 = 3;
 pub enum Mode {
     Image,
     Gif,
+    Webp,
     Video,
 }
 impl Mode {
     fn ext(self) -> &'static str {
-        if self == Self::Gif {
-            "gif"
-        } else {
-            "mp4"
+        match self {
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+            Self::Video => "mp4",
+            Self::Image => unreachable!("not a recording"),
         }
     }
 }
 type ResultFile = io::Result<Option<(PathBuf, Vec<u8>)>>;
 pub struct Session {
     mode: Mode,
+    sound: bool,
     signal: Arc<AtomicU8>,
     progress: Arc<AtomicU8>,
     result: Receiver<ResultFile>,
@@ -43,6 +46,7 @@ pub struct Session {
     phase: u8,
 }
 struct Job {
+    audio_pid: Option<u32>,
     dir: PathBuf,
     name: String,
     mode: Mode,
@@ -78,7 +82,13 @@ impl Drop for Temp {
         if !self.keep_source {
             let _ = fs::remove_file(self.dir.join("source.mp4"));
         }
-        for name in ["result.mp4", "result.gif", "palette.png"] {
+        for name in [
+            "app.pcm",
+            "result.mp4",
+            "result.gif",
+            "result.webp",
+            "palette.png",
+        ] {
             let _ = fs::remove_file(self.dir.join(name));
         }
         let _ = fs::remove_dir(&self.dir);
@@ -87,7 +97,7 @@ impl Drop for Temp {
 impl Job {
     fn run(&self, mut grab: impl FnMut(&Canvas) -> io::Result<()>) -> ResultFile {
         let (_, _, w, h) = self.rect;
-        let fps = if self.mode == Mode::Gif { 12 } else { 24 };
+        let fps = if self.mode == Mode::Video { 24 } else { 12 };
         let mut command = ffmpeg()?;
         fs::create_dir_all(&self.dir)?;
         let stamp = std::time::SystemTime::now()
@@ -103,6 +113,10 @@ impl Job {
             keep_source: false,
         };
         let source = tmp.dir.join("source.mp4");
+        let mut sound = self
+            .audio_pid
+            .map(|pid| audio::Audio::open(pid, &tmp.dir.join("app.pcm")))
+            .transpose()?;
 
         let mut child = command
             .args([
@@ -142,6 +156,9 @@ impl Job {
         let period = Duration::from_secs_f64(1. / fps as f64);
         let mut next = start;
         let capture = (|| -> io::Result<()> {
+            if let Some(audio) = &sound {
+                audio.start()?;
+            }
             loop {
                 match self.signal.load(Relaxed) {
                     ABORT => break,
@@ -149,7 +166,13 @@ impl Job {
                     PAUSED => {
                         let pause = Instant::now();
                         while self.signal.load(Relaxed) == PAUSED {
-                            thread::sleep(Duration::from_millis(15))
+                            if let Some(audio) = &mut sound {
+                                audio.drain(None)?;
+                            }
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        if let Some(audio) = &mut sound {
+                            audio.drain(None)?;
                         }
                         let elapsed = pause.elapsed();
                         start += elapsed;
@@ -157,6 +180,9 @@ impl Job {
                         continue;
                     }
                     _ => (),
+                }
+                if let Some(audio) = &mut sound {
+                    audio.drain(Some(start))?;
                 }
                 if let Some(wait) = next.checked_duration_since(Instant::now()) {
                     thread::sleep(wait.min(Duration::from_millis(10)));
@@ -172,6 +198,9 @@ impl Job {
                 if next < Instant::now() {
                     next = Instant::now()
                 }
+            }
+            if let Some(audio) = &mut sound {
+                audio.drain(Some(start))?;
             }
             Ok(())
         })();
@@ -190,12 +219,17 @@ impl Job {
                 "Recording failed. Check FFmpeg and available disk space.",
             ));
         }
-        let result = self.encode(
-            &tmp.dir,
-            &source,
-            count,
-            seconds * fps as f64 / count as f64,
-        );
+        let result = (|| {
+            if let Some(audio) = sound {
+                audio.finish(seconds)?;
+            }
+            self.encode(
+                &tmp.dir,
+                &source,
+                count,
+                seconds * fps as f64 / count as f64,
+            )
+        })();
         match result {
             Ok(Some(path)) => Ok(Some((path, thumb.bgra()))),
             Ok(None) => Ok(None),
@@ -254,7 +288,22 @@ impl Job {
             Ok(cmd)
         };
         let mut cmd = prepare()?;
-        if self.mode == Mode::Gif {
+        if self.mode == Mode::Webp {
+            cmd.args([
+                "-vf",
+                &format!("crop={w}:{h}:0:0:exact=1"),
+                "-c:v",
+                "libwebp_anim",
+                "-quality",
+                if self.optimize { "80" } else { "90" },
+                "-compression_level",
+                if self.optimize { "6" } else { "3" },
+                "-loop",
+                "0",
+                "-fps_mode",
+                "vfr",
+            ]);
+        } else if self.mode == Mode::Gif {
             let crop = format!("crop={w}:{h}:0:0:exact=1");
             if self.optimize {
                 let palette = tmp.join("palette.png");
@@ -278,6 +327,21 @@ impl Job {
             }
             cmd.args(["-loop", "0", "-fps_mode", "vfr"]);
         } else {
+            if self.audio_pid.is_some() {
+                cmd.args([
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    &audio::RATE.to_string(),
+                    "-ac",
+                    "2",
+                    "-i",
+                ])
+                .arg(tmp.join("app.pcm"))
+                .args([
+                    "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k",
+                ]);
+            }
             if self.optimize {
                 cmd.args([
                     "-c:v",
@@ -381,6 +445,7 @@ impl Session {
         let (tx, result) = mpsc::channel();
         let state = Self {
             mode: job.mode,
+            sound: job.audio_pid.is_some(),
             signal: job.signal.clone(),
             progress: job.progress.clone(),
             started: Instant::now(),
@@ -430,6 +495,8 @@ impl Session {
                 "{}   {:02}:{:02}",
                 if self.phase == PAUSED {
                     "Paused".into()
+                } else if self.sound {
+                    "MP4 + audio".into()
                 } else {
                     self.mode.ext().to_uppercase()
                 },
@@ -437,6 +504,32 @@ impl Session {
                 elapsed % 60
             ),
         }
+    }
+    unsafe fn sync_outline(&self, hw: HWND) {
+        if self.phase >= STOP {
+            ShowWindow(hw, SW_HIDE);
+        } else {
+            InvalidateRect(hw, null_mut(), 0);
+        }
+    }
+    pub unsafe fn paint_outline(&self, dc: HDC, w: i32, h: i32) {
+        let color: u32 = if self.phase == PAUSED {
+            0xffb243
+        } else {
+            0xff4566
+        };
+        let brush = CreateSolidBrush(color.swap_bytes() >> 8);
+        FillRect(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            brush,
+        );
+        DeleteObject(brush);
     }
     pub fn draw(&self, c: &Canvas) {
         c.ui((0, 0, 436, 56), 2, |b| {
@@ -458,7 +551,14 @@ impl Session {
                 }
                 return;
             }
-            b.label((38, 0, 126, 56), &self.label(), 15, WHITE, true, false);
+            b.label(
+                (35, 0, 124, 56),
+                &self.label(),
+                if self.sound { 13 } else { 15 },
+                WHITE,
+                true,
+                false,
+            );
             for (i, name) in [
                 if self.phase == PAUSED {
                     "Resume"
@@ -485,15 +585,74 @@ impl Session {
         })
     }
 }
+pub unsafe fn outline_window() -> HWND {
+    window(
+        "Snapink recording border",
+        WS_POPUP,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+    )
+}
+
+// Draw the ring outside the captured pixels. At a desktop edge, inset just
+// that side so full-screen recordings have a visible border as well.
+unsafe fn outline(hw: HWND, (x, y, w, h): Box4) -> bool {
+    let (vx, vy) = (
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+    );
+    let (right, bottom) = (
+        vx + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        vy + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    );
+    let pad = 3;
+    let (l, t) = ((x - pad).max(vx), (y - pad).max(vy));
+    let (width, height) = ((x + w + pad).min(right) - l, (y + h + pad).min(bottom) - t);
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let ring = CreateRectRgn(0, 0, width, height);
+    let hole = CreateRectRgn(pad, pad, width - pad, height - pad);
+    let ok = CombineRgn(ring, ring, hole, RGN_DIFF) != 0;
+    DeleteObject(hole);
+    if !ok || SetWindowRgn(hw, ring, 0) == 0 {
+        DeleteObject(ring);
+        return false;
+    }
+    SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA) != 0
+        && SetWindowDisplayAffinity(hw, WDA_EXCLUDEFROMCAPTURE) != 0
+        && SetWindowPos(
+            hw,
+            HWND_TOPMOST,
+            l,
+            t,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        ) != 0
+}
+
 impl App {
-    pub unsafe fn begin_film(&mut self, rect: Box4, mode: Mode) {
+    pub unsafe fn begin_film(&mut self, rect: Box4, mode: Mode, target: Option<selection::Target>) {
         self.motion.reset(self.main);
         self.desktop = None;
         self.pending = None;
         ShowWindow(self.overlay, SW_HIDE);
         DwmFlush();
         let (x, y, w, h) = rect;
-        let name = output::app_name((x + w / 2, y + h / 2), self.overlay);
+        let audio_pid = if self.prefs.app_audio && mode == Mode::Video {
+            let Some(pid) = target.and_then(|t| t.process()) else {
+                self.status = "No app for audio. Select a window or turn off App audio.".into();
+                self.show();
+                return;
+            };
+            Some(pid)
+        } else {
+            None
+        };
+        let name = target
+            .and_then(|t| t.process())
+            .and_then(|pid| output::process_name(pid))
+            .unwrap_or_else(|| output::app_name((x + w / 2, y + h / 2), self.overlay));
         let dir = match self.prefs.location() {
             Ok(p) => p.join(output::today()),
             Err(e) => {
@@ -531,7 +690,13 @@ impl App {
             self.show();
             return;
         }
+        if !outline(self.outline, rect) {
+            self.status = "Windows could not exclude the recording outline.".into();
+            self.show();
+            return;
+        }
         let job = Job {
+            audio_pid,
             dir,
             name,
             mode,
@@ -550,6 +715,7 @@ impl App {
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
         self.session = Some(Session::new(job));
+        self.paint(self.outline);
         self.paint(self.controls);
         SetTimer(self.main, POLL, 100, None);
     }
@@ -557,7 +723,8 @@ impl App {
         let Some(s) = &mut self.session else { return };
         if m.hwnd == self.controls {
             if m.message == CLOSE {
-                s.change(STOP)
+                s.change(STOP);
+                s.sync_outline(self.outline);
             }
             if m.message == WM_LBUTTONDOWN {
                 if inside((160, 9, 82, 38), p) {
@@ -575,6 +742,7 @@ impl App {
                         GetMessagePos() as _,
                     );
                 }
+                s.sync_outline(self.outline);
                 self.paint(self.controls);
             }
             return;
@@ -612,6 +780,7 @@ impl App {
                     3 => s.change(ABORT),
                     _ => (),
                 }
+                s.sync_outline(self.outline);
                 self.paint(self.controls);
             } else if m.lParam as u32 == WM_LBUTTONUP {
                 SetForegroundWindow(self.controls);
@@ -634,19 +803,21 @@ impl App {
             result => {
                 KillTimer(self.main, POLL);
                 ShowWindow(self.controls, SW_HIDE);
+                ShowWindow(self.outline, SW_HIDE);
                 self.session = None;
                 self.tray_progress(255);
                 match result {
                     Ok(Ok(Some((path, data)))) => {
                         let mut thumb = Canvas::new(296, 164);
                         thumb.load_bgra(&data);
-                        self.last = Some((path, thumb));
-                        self.color_notice = None;
-                        self.sequence = self.sequence.wrapping_add(1);
-                        self.banner = None;
-                        self.preview(320, 246, 4800)
+                        self.copied = None;
+                        self.notify_saved(path, thumb, true);
                     }
-                    Ok(Ok(None)) => self.tray(NIM_MODIFY, "Recording discarded."),
+                    Ok(Ok(None)) => {
+                        if self.prefs.native {
+                            self.tray(NIM_MODIFY, "Recording discarded.")
+                        }
+                    }
                     e => {
                         self.status = match e {
                             Ok(Err(e)) => e.to_string(),
@@ -668,9 +839,13 @@ fn encoder_flow() {
         (Mode::Gif, true, false),
         (Mode::Video, false, false),
         (Mode::Gif, false, false),
+        (Mode::Webp, true, false),
+        (Mode::Webp, false, false),
+        (Mode::Webp, true, true),
         (Mode::Video, true, true),
     ] {
         let job = Job {
+            audio_pid: None,
             dir: PathBuf::from("target/record-test"),
             name: format!("test-{optimize}"),
             mode,
@@ -706,6 +881,14 @@ fn encoder_flow() {
         let path = file.unwrap().0;
         assert!(path.metadata().unwrap().len() > 100);
         assert_eq!(job.progress.load(Relaxed), 100);
+        if mode == Mode::Webp {
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(&bytes[8..12], b"WEBP");
+            assert!(bytes.windows(4).any(|w| w == b"ANIM"));
+            assert!(bytes.windows(4).filter(|w| *w == b"ANMF").count() >= 2);
+            assert_eq!(&bytes[24..30], &[64, 1, 0, 180, 0, 0]);
+        }
         assert!(ffmpeg()
             .unwrap()
             .arg("-i")
@@ -716,4 +899,93 @@ fn encoder_flow() {
             .success());
         println!("{}", path.display());
     }
+}
+
+#[test]
+#[ignore = "Plays two quiet generated tones with FFplay and checks process-isolated AAC in an MP4"]
+fn audio_isolation() {
+    // Create sibling processes so the selected tree cannot include the other player.
+    let player = |freq: u32| {
+        Command::new("ffplay.exe")
+            .creation_flags(0x08000000)
+            .args([
+                "-nodisp",
+                "-autoexit",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:duration=2,volume=0.012"),
+            ])
+            .spawn()
+            .unwrap()
+    };
+    let mut target = player(660);
+    let mut other = player(1320);
+    let job = Job {
+        dir: PathBuf::from("target/record-test"),
+        name: "isolated".into(),
+        rect: (0, 0, 320, 180),
+        mode: Mode::Video,
+        optimize: true,
+        audio_pid: Some(target.id()),
+        signal: Arc::new(AtomicU8::new(ACTIVE)),
+        progress: Arc::new(AtomicU8::new(0)),
+    };
+    let mut n = 0;
+    let (path, _) = job
+        .run(|c| {
+            c.panel((0, 0, c.w, c.h), BG, 0);
+            n += 1;
+            if n == 10 {
+                let flag = job.signal.clone();
+                flag.store(PAUSED, Relaxed);
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(200));
+                    flag.store(ACTIVE, Relaxed);
+                });
+            }
+            if n == 28 {
+                job.signal.store(STOP, Relaxed);
+            }
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(target.wait().unwrap().success() && other.wait().unwrap().success());
+    let output = ffmpeg()
+        .unwrap()
+        .arg("-i")
+        .arg(&path)
+        .args([
+            "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "44100", "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let samples = output.stdout.as_chunks::<2>().0;
+    let level = |hz: f64| {
+        let chunks = samples.as_chunks::<4410>().0;
+        let mut peak = 0f64;
+        for chunk in chunks {
+            let (mut a, mut b) = (0., 0.);
+            for (i, s) in chunk.iter().enumerate() {
+                let v = i16::from_le_bytes(*s) as f64;
+                let (sn, cs) = (i as f64 * hz * std::f64::consts::TAU / 44100.).sin_cos();
+                a += sn * v;
+                b += cs * v;
+            }
+            peak = peak.max(a.hypot(b) * 2. / 4410.);
+        }
+        peak
+    };
+    let (chosen, excluded) = (level(660.), level(1320.));
+    println!(
+        "{} samples, chosen {chosen:.2}, other {excluded:.2}, {}",
+        samples.len(),
+        path.display()
+    );
+    assert!((44000..60000).contains(&samples.len()));
+    assert!(chosen > 1. && chosen > excluded * 10.);
 }

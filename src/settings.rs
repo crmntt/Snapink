@@ -3,26 +3,28 @@ use std::{io, os::windows::ffi::OsStrExt, path::Path};
 use windows_sys::Win32::System::Registry::*;
 
 #[cfg(test)]
-const SETTINGS: &str = r"Software\Snapink\PreferencesSmoke";
+pub(super) const SETTINGS: &str = r"Software\Snapink\PreferencesSmoke";
 #[cfg(not(test))]
-const SETTINGS: &str = r"Software\Snapink";
+pub(super) const SETTINGS: &str = r"Software\Snapink";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-pub const NAMES: [&str; 4] = [
+pub const NAMES: [&str; 5] = [
     "Alternate region",
     "Full screen",
     "Select region",
     "Color picker",
+    "Copy text (OCR)",
 ];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key(pub u32, pub u16);
-const DEFAULT: [Key; 4] = [
+const DEFAULT: [Key; NAMES.len()] = [
     Key(MOD_CONTROL | MOD_SHIFT, VK_1),
     Key(MOD_CONTROL | MOD_SHIFT, VK_2),
     Key(0, VK_SNAPSHOT),
     Key(MOD_CONTROL, VK_SNAPSHOT),
+    Key(MOD_ALT, VK_SNAPSHOT),
 ];
 
-fn read(key: &str, name: &str) -> Option<String> {
+pub(super) fn read(key: &str, name: &str) -> Option<String> {
     let mut data = vec![0u16; 32768];
     let mut size = (data.len() * 2) as u32;
     let result = unsafe {
@@ -91,9 +93,11 @@ pub fn save_styles(value: &styles::Styles) -> io::Result<()> {
 }
 pub struct Preferences {
     pub styles: styles::Styles,
+    pub updates: bool,
+    pub app_audio: bool,
     pub auto_save: bool,
     pub optimize: bool,
-    pub keys: [Key; 4],
+    pub keys: [Key; NAMES.len()],
     pub root: Option<PathBuf>,
     pub startup: bool,
     pub native: bool,
@@ -102,6 +106,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             styles: Default::default(),
+            updates: true,
+            app_audio: false,
             auto_save: false,
             optimize: true,
             keys: DEFAULT,
@@ -118,12 +124,14 @@ impl Preferences {
                 .as_deref()
                 .map(styles::Styles::decode)
                 .unwrap_or_default(),
+            updates: read(SETTINGS, "AutoUpdates").as_deref() != Some("off"),
+            app_audio: read(SETTINGS, "AppAudio").as_deref() == Some("on"),
             auto_save: read(SETTINGS, "AutoSaveRegion").as_deref() == Some("on"),
             optimize: read(SETTINGS, "Optimize").as_deref() != Some("off"),
             root: read(SETTINGS, "Folder")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute()),
-            native: read(SETTINGS, "Notifications").as_deref() != Some("preview"),
+            native: read(SETTINGS, "Notifications").as_deref() != Some("off"),
             startup: read(RUN, "Snapink")
                 .is_some_and(|s| start_command().is_ok_and(|cmd| cmd == s)),
             ..Self::default()
@@ -242,6 +250,16 @@ impl App {
                 startup(!self.prefs.startup)?;
                 self.prefs.startup = !self.prefs.startup;
             }
+            Action::AutoUpdates => {
+                let enabled = !self.prefs.updates;
+                write(SETTINGS, "AutoUpdates", (!enabled).then_some("off"))?;
+                self.prefs.updates = enabled;
+            }
+            Action::AppAudio => {
+                let enabled = !self.prefs.app_audio;
+                write(SETTINGS, "AppAudio", enabled.then_some("on"))?;
+                self.prefs.app_audio = enabled;
+            }
             Action::AutoSave => {
                 let enabled = !self.prefs.auto_save;
                 write(SETTINGS, "AutoSaveRegion", enabled.then_some("on"))?;
@@ -256,11 +274,7 @@ impl App {
                 self.prefs.optimize = !self.prefs.optimize;
             }
             Action::Notify => {
-                let value = if self.prefs.native {
-                    "preview"
-                } else {
-                    "windows"
-                };
+                let value = if self.prefs.native { "off" } else { "windows" };
                 write(SETTINGS, "Notifications", Some(value))?;
                 self.prefs.native = !self.prefs.native;
             }
@@ -373,7 +387,8 @@ fn shortcut_formats() {
     assert_eq!(Key(0, VK_F10).label(), "F10");
     assert!(!Key(0, VK_A).valid());
     assert!(!Key(MOD_SHIFT, VK_B).valid());
-    assert_eq!(DEFAULT[3].label(), "Ctrl + Print Screen")
+    assert_eq!(DEFAULT[3].label(), "Ctrl + Print Screen");
+    assert_eq!(DEFAULT[4].label(), "Alt + Print Screen");
 }
 
 #[test]
@@ -383,7 +398,7 @@ fn preferences_roundtrip() {
         let mut app = App::new();
         app.main = window("Snapink preference test", WS_OVERLAPPEDWINDOW, 0);
         app.settings = true;
-        app.hot = [false; 4];
+        app.hot = [false; NAMES.len()];
         app.prefs.keys[0] = Key(MOD_ALT | MOD_CONTROL, VK_F19);
         app.hot[0] = app.prefs.keys[0].bind(app.main, 0);
         assert!(app.hot[0]);
@@ -403,12 +418,22 @@ fn preferences_roundtrip() {
             .join("target")
             .join("Snaps & pictures");
         write(SETTINGS, "Folder", place.to_str()).unwrap();
+        write(SETTINGS, "AppAudio", None).unwrap();
+        assert!(!Preferences::load().app_audio);
+        app.act(Action::AppAudio);
+        assert!(Preferences::load().app_audio);
+        app.act(Action::AppAudio);
+        assert!(!Preferences::load().app_audio);
         write(SETTINGS, "AutoSaveRegion", None).unwrap();
         assert!(!Preferences::load().auto_save);
         app.act(Action::AutoSave);
         assert!(Preferences::load().auto_save);
         app.act(Action::AutoSave);
         assert!(!Preferences::load().auto_save);
+        app.preference(Action::AutoUpdates).unwrap();
+        assert!(!Preferences::load().updates);
+        app.preference(Action::AutoUpdates).unwrap();
+        assert!(Preferences::load().updates);
         app.act(Action::Notify);
         app.act(Action::Optimize);
         assert!(!Preferences::load().optimize);

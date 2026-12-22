@@ -10,10 +10,14 @@ pub fn height(recent: &[u32]) -> i32 {
         H + 64
     }
 }
-pub const ANCHOR: i32 = 474;
+pub fn anchor(bar_width: i32) -> i32 {
+    bar_width - 352
+}
 const FIELD: Box4 = (16, 48, 256, 126);
 const HUE: Box4 = (16, 191, 256, 12);
 
+const AUTO_COLOR: Box4 = (99, 10, 92, 28);
+const OUTLINE_HEIGHT: i32 = 64;
 const SAMPLE: Box4 = (202, 8, 32, 32);
 const CANCEL: Box4 = (240, 8, 32, 32);
 
@@ -21,11 +25,19 @@ const CANCEL: Box4 = (240, 8, 32, 32);
 enum Drag {
     Color,
     Hue,
+    Width,
+}
+struct OutlineEdit {
+    original: OutlineStyle,
+    current: OutlineStyle,
+    ink: u32,
+    auto_width: i32,
 }
 pub struct Palette {
     pub origin: Pt,
     recent: Vec<u32>,
     original: u32,
+    outline: Option<OutlineEdit>,
     dirty: bool,
     h: f32,
     s: f32,
@@ -60,7 +72,7 @@ fn rgb(h: f32, s: f32, v: f32) -> u32 {
     u32::from_be_bytes([0, channel(5.), channel(3.), channel(1.)])
 }
 
-pub fn wheel(color: u32) -> Canvas {
+pub fn wheel(color: u32, preset_selected: bool) -> Canvas {
     let mut tile = Canvas::new(24, 24);
     for (i, p) in tile.pixels_mut().iter_mut().enumerate() {
         let dx = (i % 24) as f32 - 11.5;
@@ -72,7 +84,7 @@ pub fn wheel(color: u32) -> Canvas {
         let base = mix(0x161720, ring, coverage);
         *p = mix(base, color, ((6. - radius).clamp(0., 1.) * 256.) as u32);
     }
-    if COLORS.contains(&color) {
+    if preset_selected {
         tile.disc((12, 12), 7, 0x161720);
         tile.stroke(&[(8, 12), (16, 12)], WHITE, 2);
         tile.stroke(&[(12, 8), (12, 16)], WHITE, 2);
@@ -87,6 +99,7 @@ impl Palette {
             origin,
             recent: recent.to_vec(),
             original,
+            outline: None,
             dirty,
             h,
             s,
@@ -98,7 +111,28 @@ impl Palette {
         }
     }
     pub fn height(&self) -> i32 {
-        height(&self.recent)
+        height(&self.recent) + if self.is_outline() { OUTLINE_HEIGHT } else { 0 }
+    }
+    pub fn is_outline(&self) -> bool {
+        self.outline.is_some()
+    }
+    fn auto_width_box(&self) -> Box4 {
+        (216, self.height() - 116, 56, 28)
+    }
+    fn slider(&self) -> Box4 {
+        (16, self.height() - 86, 256, 26)
+    }
+    fn outline_control(&self, p: Pt) -> Option<Box4> {
+        self.outline.as_ref()?;
+        [AUTO_COLOR, self.auto_width_box(), self.slider()]
+            .into_iter()
+            .find(|&r| inside(r, p))
+    }
+    fn set_custom_color(&mut self) {
+        let color = self.value();
+        if let Some(outline) = &mut self.outline {
+            outline.current.color = Some(color);
+        }
     }
     fn hex_box(&self) -> Box4 {
         (16, self.height() - 52, 152, 36)
@@ -117,12 +151,22 @@ impl Palette {
     }
     fn change(&mut self, c: u32) {
         (self.h, self.s, self.v) = hsv(c);
+        self.set_custom_color();
         self.input = None;
         self.select_all = false;
     }
     fn set_position(&mut self, p: Pt) {
         let x = ((p.0 - FIELD.0) as f32 / (FIELD.2 - 1) as f32).clamp(0., 1.);
         match self.drag {
+            Some(Drag::Width) => {
+                let (left, _, width, _) = self.slider();
+                let k = ((p.0 - left - 8) as f32 / (width - 16) as f32).clamp(0., 1.);
+                if let Some(outline) = &mut self.outline {
+                    outline.current.width =
+                        Some(1 + (k * (OutlineStyle::MAX_WIDTH - 1) as f32).round() as i32);
+                }
+                return;
+            }
             Some(Drag::Hue) => self.h = x,
             Some(Drag::Color) => {
                 self.s = x;
@@ -130,6 +174,7 @@ impl Palette {
             }
             None => return,
         }
+        self.set_custom_color();
         self.input = None;
         self.select_all = false;
     }
@@ -166,7 +211,47 @@ impl Palette {
                     );
                 }
             }
-            c.label((16, 6, 182, 36), "Custom color", 16, WHITE, true, false);
+            if let Some(edit) = &self.outline {
+                c.label((16, 6, 80, 36), "Outline", 16, WHITE, true, false);
+                let auto = |r, label, on| {
+                    let over = inside(r, p);
+                    c.card(
+                        r,
+                        if on {
+                            0x40345f
+                        } else if over {
+                            0x343644
+                        } else {
+                            0x232531
+                        },
+                        if on || over { 0x987eef } else { 0x454756 },
+                        9,
+                    );
+                    c.label(
+                        r,
+                        label,
+                        13,
+                        if on { 0xd3c5ff } else { 0xd2d3df },
+                        true,
+                        true,
+                    );
+                };
+                auto(AUTO_COLOR, "Auto color", edit.current.color.is_none());
+                auto(self.auto_width_box(), "Auto", edit.current.width.is_none());
+                let y = self.auto_width_box().1;
+                let width = edit.current.width.unwrap_or(edit.auto_width);
+                c.label((16, y, 83, 28), "Thickness", 14, WHITE, true, false);
+                c.label(
+                    (156, y, 54, 28),
+                    &format!("{width} px"),
+                    14,
+                    0xd3c5ff,
+                    true,
+                    true,
+                );
+            } else {
+                c.label((16, 6, 182, 36), "Custom color", 16, WHITE, true, false);
+            }
             for (r, g) in [(SAMPLE, Glyph::Picker), (CANCEL, Glyph::Close)] {
                 if inside(r, p) {
                     c.panel(r, 0x303342, 9)
@@ -260,6 +345,29 @@ impl Palette {
             canvas.disc(center, 10, mix(rgb, WHITE, 68));
             canvas.disc(center, 9, rgb);
         }
+        if let Some(edit) = &self.outline {
+            let width = edit.current.width.unwrap_or(edit.auto_width);
+            let y = self.auto_width_box().1 + 14;
+            let line = [(105, y), (141, y)];
+            canvas.stroke(&line, col, 4 + width * 2);
+            canvas.stroke(&line, edit.ink, 4);
+            let (x, y, w, _) = self.slider();
+            let (left, right, mid) = (x + 8, x + w - 8, y + 13);
+            let thumb = left
+                + ((width - 1) as f32 * (right - left) as f32
+                    / (OutlineStyle::MAX_WIDTH - 1) as f32)
+                    .round() as i32;
+            canvas.stroke(&[(left, mid), (right, mid)], 0x424456, 4);
+            if thumb > left {
+                canvas.stroke(&[(left, mid), (thumb, mid)], 0x9f83ff, 4);
+            }
+            canvas.disc(
+                (thumb, mid),
+                if inside(self.slider(), p) { 9 } else { 8 },
+                0x997aff,
+            );
+            canvas.disc((thumb, mid), 5, WHITE);
+        }
         canvas.disc((35, h - 34), 12, 0x77798b);
         canvas.disc((35, h - 34), 11, col);
         canvas
@@ -293,6 +401,46 @@ unsafe fn paste_hex(owner: HWND) -> Option<u32> {
 }
 
 impl App {
+    pub unsafe fn open_outline(&mut self) {
+        let Some(s) = &self.shot else { return };
+        let original = self.outline_style();
+        let current = OutlineStyle {
+            enabled: true,
+            ..original
+        };
+        let ink = self.color;
+        let tool = s.active.as_ref().map_or(self.tool, |m| m.tool);
+        let mut panel = Palette::new(
+            (0, 0),
+            original
+                .color
+                .unwrap_or_else(|| OutlineStyle::contrast(ink)),
+            s.edit.dirty,
+            &self.prefs.styles.colors,
+        );
+        panel.outline = Some(OutlineEdit {
+            original,
+            current,
+            ink,
+            auto_width: OutlineStyle::auto_width(tool, self.size, &self.font),
+        });
+        let h = panel.height();
+        if let Some((x, y, _, _)) = self.popup_area(OUTLINE_CENTER, W, h, h) {
+            panel.origin = (x, y);
+            self.preview_outline(current, panel.dirty || original != current);
+            self.palette = Some(panel);
+        }
+    }
+    fn preview_outline(&mut self, style: OutlineStyle, dirty: bool) {
+        let Some(s) = &mut self.shot else { return };
+        if let Some(m) = s.active.as_mut().filter(|m| !m.tool.effect()) {
+            if m.outline != style {
+                m.outline = style;
+                s.edit.dirty = dirty;
+                s.render();
+            }
+        }
+    }
     pub unsafe fn palette_input(&mut self, msg: u32, k: u16, mouse: Pt) {
         let mut edit = self.palette.take().unwrap();
         let prev = edit.local(self.mouse);
@@ -323,7 +471,7 @@ impl App {
                 }
             }
             WM_KEYDOWN if GetKeyState(VK_CONTROL as i32) < 0 && k == VK_C => {
-                overlay::copy_hex(hw, &format!("#{:06X}", edit.value()));
+                overlay::copy_text(hw, &format!("#{:06X}", edit.value()));
             }
             WM_CHAR if k == 13 => close = edit.valid(),
             WM_CHAR
@@ -366,6 +514,18 @@ impl App {
                 } else if inside(SAMPLE, p) {
                     edit.sample = true;
                     self.precision_cursor(false);
+                } else if let Some(control) = edit.outline_control(p) {
+                    if control == edit.slider() {
+                        edit.drag = Some(Drag::Width);
+                        SetCapture(hw);
+                        edit.set_position(p);
+                    } else if control == AUTO_COLOR {
+                        let ink = edit.outline.as_ref().unwrap().ink;
+                        edit.change(OutlineStyle::contrast(ink));
+                        edit.outline.as_mut().unwrap().current.color = None;
+                    } else {
+                        edit.outline.as_mut().unwrap().current.width = None;
+                    }
                 } else if let Some(rgb) = edit.recent_at(p) {
                     edit.change(rgb);
                 } else if inside(edit.apply_box(), p) {
@@ -404,7 +564,8 @@ impl App {
                     }
                 } else {
                     edit.drag = None;
-                    repaint = edit.recent_at(p) != edit.recent_at(prev)
+                    repaint = edit.outline_control(p) != edit.outline_control(prev)
+                        || edit.recent_at(p) != edit.recent_at(prev)
                         || [SAMPLE, CANCEL, edit.apply_box()]
                             .iter()
                             .any(|&r| inside(r, p) != inside(r, prev));
@@ -414,7 +575,8 @@ impl App {
                 } else {
                     let id = if inside(edit.hex_box(), p) {
                         IDC_IBEAM
-                    } else if edit.recent_at(p).is_some()
+                    } else if edit.outline_control(p).is_some()
+                        || edit.recent_at(p).is_some()
                         || [HUE, SAMPLE, CANCEL, edit.apply_box()]
                             .iter()
                             .any(|&r| inside(r, p))
@@ -432,18 +594,35 @@ impl App {
             self.lens = None
         }
         let value = if cancel { edit.original } else { edit.value() };
-        if self.color != value {
-            self.color = value;
-            if let Some(s) = &mut self.shot {
-                if let Some(m) = &mut s.active {
-                    m.color = value;
-                    s.edit.dirty = edit.dirty || value != edit.original;
-                    s.render();
+        if let Some(outline) = &edit.outline {
+            let style = if cancel {
+                outline.original
+            } else {
+                outline.current
+            };
+            self.preview_outline(style, edit.dirty || style != outline.original);
+            if close && !cancel {
+                self.remember(|styles, _| {
+                    styles.outline = style;
+                    if let Some(color) = style.color {
+                        styles.sample(color);
+                    }
+                });
+            }
+        } else {
+            if self.color != value {
+                self.color = value;
+                if let Some(s) = &mut self.shot {
+                    if let Some(m) = &mut s.active {
+                        m.color = value;
+                        s.edit.dirty = edit.dirty || value != edit.original;
+                        s.render();
+                    }
                 }
             }
-        }
-        if close && !cancel {
-            self.remember(|styles, _| styles.ink(value))
+            if close && !cancel {
+                self.remember(|styles, _| styles.ink(value))
+            }
         }
         if close || cancel {
             if GetCapture() == hw {
@@ -510,4 +689,54 @@ fn preview() {
         .unwrap()
         .display()
     )
+}
+
+#[test]
+fn outline_panel() {
+    let mut app = App::new();
+    let (w, h) = (960, 600);
+    let image = Canvas::new(w, h);
+    image.panel((0, 0, w, h), 0xe7e8f0, 0);
+    app.desktop = Some(Desktop {
+        image,
+        frame: Canvas::new(w, h),
+        start: None,
+        end: (700, 400),
+        picker: false,
+        origin: (0, 0),
+    });
+    unsafe { app.edit_region((50, 40, 800, 400)) };
+    app.bar = (40, 475);
+    app.color = WHITE;
+    app.prefs.styles.colors = COLORS.to_vec();
+    app.prefs.styles.outline = OutlineStyle {
+        enabled: true,
+        color: Some(0x8452f7),
+        width: Some(4),
+    };
+    unsafe {
+        app.open_outline();
+    }
+    let panel = app.palette.as_ref().unwrap();
+    let (x, y) = panel.origin;
+    let height = panel.height();
+    assert!(x >= 0 && x + W <= w && y >= 0 && y + panel.height() <= app.bar.1);
+    let out = Canvas::new(w, h);
+    unsafe {
+        app.paint_overlay(out.dc);
+    }
+    let preview = out.crop((x - 88, y - 24, W + 176, height + 120));
+    println!(
+        "{}",
+        output::save(
+            &PathBuf::from("target"),
+            "outline-picker",
+            false,
+            preview.w as _,
+            preview.h as _,
+            &preview.rgb()
+        )
+        .unwrap()
+        .display()
+    );
 }

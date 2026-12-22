@@ -24,6 +24,48 @@ fn near(p: Pt, a: Pt, b: Pt, r: i32) -> bool {
 }
 
 impl Mark {
+    fn outline_color(&self) -> u32 {
+        self.outline
+            .color
+            .unwrap_or_else(|| OutlineStyle::contrast(self.color))
+    }
+    pub(super) fn rim(&self) -> i32 {
+        if !self.outline.enabled || self.tool.effect() {
+            return 0;
+        }
+        self.outline
+            .width
+            .unwrap_or_else(|| OutlineStyle::auto_width(self.tool, self.size, &self.font))
+    }
+    fn stroke(&self, c: &Canvas, path: &[Pt]) {
+        let rim = self.rim();
+        if rim > 0 {
+            c.stroke(path, self.outline_color(), self.size + 2 * rim);
+        }
+        c.stroke(path, self.color, self.size);
+    }
+    // Rebuild just the changed pixels from before the pen went down. Painting
+    // each segment separately would leave a rim across joins and crossings.
+    pub(super) fn preview_pen(&self, c: &Canvas, base: &Canvas, region: Box4) {
+        let (x, y, w, h) = region;
+        let tile = base.crop(region);
+        // Skip old segments until the first one that can touch this tile.
+        let pad = self.size / 2 + self.rim() + 1;
+        let first = self
+            .pts
+            .windows(2)
+            .position(|pair| {
+                let (u, v, dx, dy) = bounds(pair[0], pair[1]);
+                u + dx >= x - pad && v + dy >= y - pad && u <= x + w + pad && v <= y + h + pad
+            })
+            .unwrap_or(0);
+        let local: Vec<_> = self.pts[first..]
+            .iter()
+            .map(|&(u, v)| (u - x, v - y))
+            .collect();
+        self.stroke(&tile, &local);
+        c.blit(&tile, region);
+    }
     fn layout(&self, c: &Canvas, draw: bool, caret: Option<(usize, bool)>) -> Box4 {
         let (x, y) = self.pts[0];
         unsafe {
@@ -40,8 +82,27 @@ impl Mark {
             };
             let sz = extent(self.text.len());
             let h = sz.cy.max(self.font.lfHeight.abs());
+            let rim = self.rim();
             if draw {
                 SetBkMode(c.dc, TRANSPARENT as _);
+                if rim > 0 && !self.text.is_empty() && !matches!(caret, Some((_, true))) {
+                    // Use the same antialiased glyphs and font fallback as the text itself.
+                    SetTextColor(c.dc, bgr(self.outline_color()));
+                    for dy in -rim..=rim {
+                        for dx in -rim..=rim {
+                            let d = dx * dx + dy * dy;
+                            if d > 0 && d <= rim * rim + rim {
+                                TextOutW(
+                                    c.dc,
+                                    x + dx,
+                                    y + dy,
+                                    self.text.as_ptr(),
+                                    self.text.len() as _,
+                                );
+                            }
+                        }
+                    }
+                }
                 SetTextColor(c.dc, bgr(self.color));
                 if let Some((pos, all)) = caret {
                     if all {
@@ -56,7 +117,7 @@ impl Mark {
             }
             RestoreDC(c.dc, saved);
             DeleteObject(f);
-            (x, y, sz.cx.max(4), h)
+            (x - rim, y - rim, sz.cx.max(4) + 2 * rim, h + 2 * rim)
         }
     }
     fn caret_at(&self, c: &Canvas, p: Pt) -> usize {
@@ -114,22 +175,25 @@ impl Mark {
             _ => self.pts.as_slice().into(),
         }
     }
-    pub fn draw(&self, c: &Canvas, caret: Option<(usize, bool)>) {
+    pub fn draw(&self, c: &Canvas, original: &Canvas, caret: Option<(usize, bool)>) {
+        if self.tool.effect() {
+            self.draw_effect(c, original);
+            return;
+        }
         if self.tool == Tool::Text {
             self.layout(c, true, caret);
             return;
         }
         let path = self.path();
-        c.stroke(&path, self.color, self.size);
+        self.stroke(c, &path);
         if self.tool == Tool::Step {
             let (x, y) = self.pts[0];
             let r = self.radius();
             let rect = (x - r, y - r, 2 * r, 2 * r);
-            let lum = (self.color >> 16) * 299
-                + ((self.color >> 8) & 255) * 587
-                + (self.color & 255) * 114;
-            let ink = if lum > 150000 { 0x151622 } else { WHITE };
-            c.disc((x, y), r + 2, ink);
+            let ink = OutlineStyle::contrast(self.color);
+            if self.outline.enabled {
+                c.disc((x, y), r + self.rim(), self.outline_color());
+            }
             c.disc((x, y), r, self.color);
             c.label(
                 rect,
@@ -156,7 +220,10 @@ impl Mark {
             lo = (lo.0.min(x), lo.1.min(y));
             hi = (hi.0.max(x), hi.1.max(y));
         }
-        let n = self.size / 2;
+        if self.tool == Tool::BlurRect {
+            return (lo.0, lo.1, (hi.0 - lo.0).max(1), (hi.1 - lo.1).max(1));
+        }
+        let n = self.tool.width(self.size) / 2 + self.rim();
         (lo.0 - n, lo.1 - n, hi.0 - lo.0 + 2 * n, hi.1 - lo.1 + 2 * n)
     }
     pub fn offset(&mut self, (dx, dy): Pt) {
@@ -166,14 +233,16 @@ impl Mark {
         }
     }
     pub fn hit(&self, c: &Canvas, p: Pt) -> bool {
-        if self.tool == Tool::Text {
+        if matches!(self.tool, Tool::Text | Tool::BlurRect) {
             return inside(self.rect(c), p);
         }
-        if self.tool == Tool::Step && near(p, self.pts[0], self.pts[0], self.radius() + 3) {
+        if self.tool == Tool::Step
+            && near(p, self.pts[0], self.pts[0], self.radius() + self.rim() + 3)
+        {
             return true;
         }
         let path = self.path();
-        let r = 5 + self.size / 2;
+        let r = 5 + self.tool.width(self.size) / 2 + self.rim();
         near(p, path[0], path[0], r) || path.windows(2).any(|ab| near(p, ab[0], ab[1], r))
     }
 }
@@ -206,6 +275,7 @@ pub struct Edit {
     pub caret: usize,
     pub all: bool,
     pub dirty: bool,
+    pub brush_base: Option<Canvas>,
 }
 impl Shot {
     pub fn reframe(&mut self, desktop: &Canvas, view: Box4) {
@@ -238,24 +308,28 @@ impl Shot {
         for (i, m) in self.marks.iter().enumerate() {
             if self.edit.index == Some(i) {
                 if let Some(active) = &self.active {
-                    active.draw(c, caret)
+                    active.draw(c, &self.original, caret)
                 }
             } else {
-                m.draw(c, None)
+                m.draw(c, &self.original, None)
             }
         }
         if let Some(m) = self.active.as_ref().filter(|_| self.edit.index.is_none()) {
-            m.draw(c, caret)
+            m.draw(c, &self.original, caret)
         }
     }
-    pub fn highlight(&self, frame: &Canvas) {
-        if let Some(mark) = self.active.as_ref().filter(|_| self.edit.index.is_some()) {
+    pub fn highlight(&self, dc: HDC) {
+        if let Some(mark) = self
+            .active
+            .as_ref()
+            .filter(|m| self.edit.index.is_some() || m.tool == Tool::BlurRect)
+        {
             let (x, y, w, h) = mark.rect(&self.work);
             let (u, v, sw, sh) = self.view;
-            let left = u + x - 5;
-            let top = v + y - 5;
+            let pad = if self.edit.index.is_some() { 5 } else { 0 };
+            let left = u + x - pad;
+            let top = v + y - pad;
             unsafe {
-                let dc = frame.dc;
                 let saved = SaveDC(dc);
                 IntersectClipRect(dc, u, v, u + sw, v + sh);
                 DrawFocusRect(
@@ -263,8 +337,8 @@ impl Shot {
                     &RECT {
                         left,
                         top,
-                        right: left + w + 10,
-                        bottom: top + h + 10,
+                        right: left + w + 2 * pad,
+                        bottom: top + h + 2 * pad,
                     },
                 );
                 RestoreDC(dc, saved);
@@ -417,6 +491,7 @@ fn independent_strokes_and_history() {
             tool: Tool::Pen,
             font: default_font(),
             pts: vec![(10, y), (270, y)],
+            outline: OutlineStyle::default(),
             color: 0x1faa44,
             size: 4,
             text: vec![],
@@ -455,4 +530,68 @@ fn independent_strokes_and_history() {
     assert_eq!(s.work.pixel((50, 45)), 0x1faa44);
     s.history(false);
     assert_eq!(s.marks.len(), 1);
+}
+
+#[test]
+fn outlined_annotations_on_light_and_dark() {
+    let area = (0, 0, 200, 110);
+    for color in [WHITE, 0x151622] {
+        let base = Canvas::new(area.2, area.3);
+        base.panel(area, color, 0);
+        for tool in [Tool::Pen, Tool::Arrow, Tool::Box, Tool::Step, Tool::Text] {
+            let mut mark = Mark {
+                tool,
+                color,
+                outline: OutlineStyle::default(),
+                font: default_font(),
+                size: 4,
+                pts: vec![(40, 42), (140, 80)],
+                text: if tool == Tool::Text {
+                    "Ink".encode_utf16().collect()
+                } else {
+                    vec![49]
+                },
+            };
+            let plain = base.crop(area);
+            mark.draw(&plain, &base, None);
+            mark.outline.enabled = true;
+            let edged = base.crop(area);
+            mark.draw(&edged, &base, None);
+            assert_ne!(edged.rgb(), plain.rgb());
+            assert!(edged
+                .rgb()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|rgb| rgb == &mark.outline_color().to_be_bytes()[1..]));
+            assert!(mark.hit(&edged, (40, 42)));
+            mark.outline.color = Some(0x8754ef);
+            let mut previous = 0;
+            for width in [1, 4, 8] {
+                mark.outline.width = Some(width);
+                let custom = base.crop(area);
+                mark.draw(&custom, &base, None);
+                let count = custom
+                    .rgb()
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .filter(|rgb| **rgb == [0x87, 0x54, 0xef])
+                    .count();
+                if width > 1 {
+                    assert!(count > previous);
+                }
+                previous = count;
+            }
+            mark.outline.color = None;
+            mark.outline.width = None;
+            if tool == Tool::Pen {
+                mark.pts = vec![(20, 46), (110, 46), (65, 12), (65, 90)];
+                let live = base.crop(area);
+                mark.preview_pen(&live, &base, (56, 6, 18, 90));
+                assert_eq!(live.pixel((65, 46)), color);
+                assert_eq!(live.pixel((68, 62)), mark.outline_color());
+            }
+        }
+    }
 }

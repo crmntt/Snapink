@@ -12,17 +12,19 @@ impl Drop for Pointer {
 }
 impl Pointer {
     pub unsafe fn new(brush: Option<(u32, i32)>) -> Option<Self> {
-        let mut tile = Canvas::new(32, 32);
+        let side = brush.map_or(32, |(_, size)| (size + 12).max(32)) as usize;
+        let center = side / 2 - 1;
+        let mut tile = Canvas::new(side as _, side as _);
         for (i, pix) in tile.pixels_mut().iter_mut().enumerate() {
-            let x = (i % 32) as f32 - 15.;
-            let y = (i / 32) as f32 - 15.;
+            let x = (i % side) as f32 - center as f32;
+            let y = (i / side) as f32 - center as f32;
             let ax = x.abs();
             let ay = y.abs();
             let radius = x.hypot(y);
             let end = ((ax.max(ay) - 7.5).abs() - 2.5).max(0.);
             let arm = end.hypot(ax.min(ay)) - 0.85;
             let edge = if let Some((_, n)) = brush {
-                (radius - (n as f32 / 2. + 3.)).abs() - 0.8
+                (radius - (n as f32 / 2. + if n > 12 { 0. } else { 3. })).abs() - 0.8
             } else {
                 arm.min(radius - 1.15)
             };
@@ -31,7 +33,7 @@ impl Pointer {
             let mut color = mix(0x202032, WHITE, (256. * white) as _);
             if let Some((c, n)) = brush {
                 let coverage = (n as f32 * 0.5 + 0.5 - radius).clamp(0., 1.);
-                if coverage > 0. {
+                if n <= 12 && coverage > 0. {
                     *pix = ((coverage * 255.) as u32) << 24 | mix(0, c, (256. * coverage) as _);
                     continue;
                 }
@@ -39,14 +41,15 @@ impl Pointer {
             color = mix(0, color, (256. * alpha) as _);
             *pix = ((alpha * 255.) as u32) << 24 | color;
         }
-        let mask = CreateBitmap(32, 32, 1, 1, [0u8; 128].as_ptr().cast());
+        let zeros = vec![0u8; side * side.div_ceil(16) * 2];
+        let mask = CreateBitmap(side as _, side as _, 1, 1, zeros.as_ptr().cast());
         if mask.is_null() {
             return None;
         }
         let info = ICONINFO {
             fIcon: 0,
-            xHotspot: 15,
-            yHotspot: 15,
+            xHotspot: center as _,
+            yHotspot: center as _,
             hbmMask: mask,
             hbmColor: GetCurrentObject(tile.dc, OBJ_BITMAP as _),
         };
@@ -64,7 +67,7 @@ impl App {
     pub unsafe fn precision_cursor(&mut self, brush: bool) {
         let cursors = &mut self.pointers;
         let ptr = if brush {
-            let key = (self.color, self.size);
+            let key = (self.color, self.tool.width(self.size));
             if cursors.brush.as_ref().is_none_or(|(old, _)| *old != key) {
                 cursors.brush = Pointer::new(Some(key)).map(|p| (key, p))
             }

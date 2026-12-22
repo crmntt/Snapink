@@ -4,7 +4,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub const FRAME: usize = 31;
-pub const PREVIEW: usize = 32;
 pub const SETTINGS_CHANGED: u32 = WM_APP + 9;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,10 +41,11 @@ pub fn tint(a: u32, b: u32, t: f32) -> u32 {
 pub fn tool_x(tool: Tool) -> f32 {
     match tool {
         Tool::Select => 26.,
-        Tool::Pen => 60.,
+        Tool::Pen | Tool::BlurBrush => 60.,
         Tool::Arrow | Tool::Step => 94.,
-        Tool::Box => 128.,
+        Tool::Box | Tool::BlurRect => 128.,
         Tool::Text => 162.,
+        Tool::Eraser => 196.,
     }
 }
 
@@ -55,7 +55,6 @@ pub struct Motion {
     pub previous: Option<Canvas>,
     running: Vec<Tween>,
     now: Option<Instant>,
-    pub preview: Option<(Instant, Pt, bool)>,
 }
 
 impl Motion {
@@ -122,9 +121,6 @@ impl App {
         self.motion.enabled = allowed != 0;
         if !self.motion.enabled {
             self.motion.reset(self.main);
-            if self.motion.preview.is_some() {
-                self.preview_step(true)
-            }
             for hw in [self.main, self.overlay] {
                 if IsWindowVisible(hw) != 0 {
                     InvalidateRect(hw, null_mut(), 0);
@@ -173,59 +169,6 @@ impl App {
         }
         if let Some(a) = next {
             self.motion.play(self.main, Track::Hover(a), 0., 1., 155)
-        }
-    }
-    pub unsafe fn preview_start(&mut self, at: Pt) {
-        KillTimer(self.toast, PREVIEW);
-        self.motion.preview = None;
-        if self.motion.enabled && SetTimer(self.toast, PREVIEW, 16, None) != 0 {
-            self.motion.preview = Some((Instant::now(), at, false));
-            SetLayeredWindowAttributes(self.toast, 0, 0, LWA_ALPHA);
-        } else {
-            SetLayeredWindowAttributes(self.toast, 0, 255, LWA_ALPHA);
-        }
-    }
-    pub unsafe fn preview_hide(&mut self, animate: bool) {
-        KillTimer(self.toast, 2);
-        if animate && self.motion.enabled && IsWindowVisible(self.toast) != 0 {
-            let mut rect = RECT::default();
-            GetWindowRect(self.toast, &mut rect);
-            if SetTimer(self.toast, PREVIEW, 16, None) != 0 {
-                self.motion.preview = Some((Instant::now(), (rect.left, rect.top), true));
-                return;
-            }
-        }
-        KillTimer(self.toast, PREVIEW);
-        self.motion.preview = None;
-        ShowWindow(self.toast, SW_HIDE);
-    }
-    pub unsafe fn preview_step(&mut self, finish: bool) {
-        let Some((start, (x, y), exit)) = self.motion.preview else {
-            return;
-        };
-        let duration = if exit { 0.13 } else { 0.2 };
-        let t = if finish {
-            1.
-        } else {
-            (start.elapsed().as_secs_f32() / duration).min(1.)
-        };
-        let vis = if exit { 1. - t * t } else { ease(t) };
-        SetWindowPos(
-            self.toast,
-            null_mut(),
-            x,
-            y + ((1. - vis) * 14.).round() as i32,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-        );
-        SetLayeredWindowAttributes(self.toast, 0, (255. * vis) as u8, LWA_ALPHA);
-        if t >= 1. {
-            self.motion.preview = None;
-            KillTimer(self.toast, PREVIEW);
-            if exit {
-                ShowWindow(self.toast, SW_HIDE);
-            }
         }
     }
 }
@@ -314,12 +257,12 @@ fn render_motion() {
             132 => {
                 app.desktop.as_mut().unwrap().start = None;
                 unsafe { app.edit_region((24, 190, 912, 212)) };
-                app.bar = (125, 419);
+                app.bar = ((w - app.bar_width) / 2, 419);
                 initial = app.shot.as_ref().unwrap().work.rgb();
                 app.motion.start(Track::Bar, 0., 1., 205, now);
             }
             149 => {
-                app.mouse = (233, 444);
+                app.mouse = (app.bar.0 + 110, 444);
                 app.motion
                     .start(Track::Hover(Action::Pick(Tool::Arrow)), 0., 1., 155, now);
             }
@@ -334,7 +277,7 @@ fn render_motion() {
                 );
             }
             167 => {
-                app.mouse = (521, 445);
+                app.mouse = (app.bar.0 + palette::anchor(app.bar_width) - 3 * 26, 445);
                 app.motion
                     .start(Track::Hover(Action::Pick(Tool::Arrow)), 1., 0., 125, now);
                 app.motion

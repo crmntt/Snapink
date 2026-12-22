@@ -74,8 +74,16 @@ impl App {
         if !self.in_tray {
             return;
         }
-        let temp = if level == 255 { self.icon } else { icon(level) };
-        let tip = if let Some(s) = &self.session {
+        let temp = if level == 255 {
+            self.icon
+        } else if self.ocr_job.is_some() {
+            icon(ocr::percent(level))
+        } else {
+            icon(level)
+        };
+        let tip = if self.ocr_job.is_some() {
+            ocr::label(level)
+        } else if let Some(s) = &self.session {
             match level {
                 101 => "Recording   ·   Right-click for controls".into(),
                 102 => "Paused   ·   Right-click for controls".into(),
@@ -116,9 +124,10 @@ impl App {
         }
         data.hIcon = self.icon;
         let tip = format!(
-            "Snapink  •  Region: {}  •  Color: {}",
+            "Snapink  •  Region: {}  •  Color: {}  •  OCR: {}",
             self.key_name(if self.hot[2] { 2 } else { 0 }),
-            self.key_name(3)
+            self.key_name(3),
+            self.key_name(4)
         );
         for (t, v) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
             *t = v
@@ -148,44 +157,73 @@ impl App {
             self.hot[i] = key.bind(self.main, i);
         }
     }
-    pub unsafe fn menu(&mut self) {
+    unsafe fn tray_menu(&self) -> HMENU {
         let menu = CreatePopupMenu();
-        let region = format!(
-            "Select region\t{}",
-            self.key_name(if self.hot[2] { 2 } else { 0 })
+        let header = |title: &str| {
+            if GetMenuItemCount(menu) > 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+            }
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(title).as_ptr());
+        };
+        let item = |id, title: &str| {
+            AppendMenuW(menu, MF_STRING, id, wide(title).as_ptr());
+        };
+        header("Capture");
+        item(
+            1,
+            &format!(
+                "Select region\t{}",
+                self.key_name(if self.hot[2] { 2 } else { 0 })
+            ),
         );
-        let picker = format!("Pick color\t{}", self.key_name(3));
-        let full = format!("Full screen\t{}", self.key_name(1));
-        for (id, item) in [
-            region.as_str(),
-            full.as_str(),
-            picker.as_str(),
-            "",
-            "Open Snapink",
-            "Open capture folder",
-            "Settings",
-            "",
-            "Record region as MP4",
-            "Record full screen as MP4",
-            "Record region as GIF",
-            "Record full screen as GIF",
-            "",
-            "Quit Snapink",
-        ]
-        .iter()
-        .enumerate()
-        {
-            AppendMenuW(
-                menu,
-                if item.is_empty() {
-                    MF_SEPARATOR
-                } else {
-                    MF_STRING
-                },
-                id + 1,
-                wide(item).as_ptr(),
-            );
+        item(2, &format!("Full screen\t{}", self.key_name(1)));
+        header("Tools");
+        item(3, &format!("Pick color\t{}", self.key_name(3)));
+        if self.ocr_job.is_some() {
+            item(8, &format!("Cancel OCR   ·   {}", ocr::label(self.meter)));
+        } else {
+            item(4, &format!("Copy text (OCR)\t{}", self.key_name(4)));
         }
+        header("Record");
+        for (offset, title) in [(0, "Record region"), (1, "Record full screen")] {
+            let sub = CreatePopupMenu();
+            for (id, format) in [
+                (9, "MP4 video"),
+                (11, "Animated GIF"),
+                (13, "Animated WebP"),
+            ] {
+                AppendMenuW(sub, MF_STRING, id + offset, wide(format).as_ptr());
+            }
+            AppendMenuW(menu, MF_POPUP, sub as usize, wide(title).as_ptr());
+        }
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if self.prefs.app_audio {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            15,
+            wide("App audio for MP4").as_ptr(),
+        );
+        header("Snapink");
+        item(5, "Open Snapink");
+        item(6, "Open capture folder");
+        item(7, "Settings");
+        item(
+            16,
+            if self.updates.available.is_some() {
+                "View update on GitHub"
+            } else {
+                "Check for updates…"
+            },
+        );
+        item(17, "Quit Snapink");
+        menu
+    }
+    pub unsafe fn menu(&mut self) {
+        let menu = self.tray_menu();
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
         SetForegroundWindow(self.main);
@@ -204,6 +242,8 @@ impl App {
             1 => self.act(Action::Region),
             2 => self.act(Action::Full),
             3 => self.act(Action::Picker),
+            4 => self.act(Action::Ocr),
+            8 => self.cancel_ocr(),
             5 => {
                 self.settings = false;
                 self.show()
@@ -214,11 +254,24 @@ impl App {
                 self.status.clear();
                 self.show()
             }
-            9..=12 => self.act(Action::Film(
-                if cmd < 11 { Mode::Video } else { Mode::Gif },
+            9..=14 => self.act(Action::Film(
+                match cmd {
+                    9 | 10 => Mode::Video,
+                    11 | 12 => Mode::Gif,
+                    _ => Mode::Webp,
+                },
                 cmd % 2 == 0,
             )),
-            14 => PostQuitMessage(0),
+            15 => self.act(Action::AppAudio),
+            16 => {
+                if self.updates.available.is_none() {
+                    self.settings = true;
+                    self.recording = None;
+                    self.show();
+                }
+                self.act(Action::CheckUpdates);
+            }
+            17 => PostQuitMessage(0),
             _ => (),
         }
     }
@@ -227,11 +280,13 @@ impl App {
         ReleaseCapture();
         ShowWindow(self.overlay, SW_HIDE);
         self.desktop = None;
+        self.targets = Default::default();
         self.shade = None;
         self.adjust = None;
         self.palette = None;
         self.fonts = None;
         self.pending = None;
+        self.ocr_select = false;
         self.shot = None;
         self.buttons.clear();
         self.status.clear();
@@ -240,5 +295,27 @@ impl App {
         } else {
             self.show()
         }
+    }
+}
+
+#[test]
+fn tray_categories() {
+    unsafe {
+        let a = App::new();
+        let menu = a.tray_menu();
+        for (index, name) in [(0, "Capture"), (4, "Tools"), (8, "Record"), (13, "Snapink")] {
+            let mut title = [0; 64];
+            let count = GetMenuStringW(menu, index, title.as_mut_ptr(), 64, MF_BYPOSITION);
+            assert_eq!(String::from_utf16_lossy(&title[..count as usize]), name);
+        }
+        assert_eq!(GetMenuItemID(menu, 6), 4);
+        for i in 0..2 {
+            let formats = GetSubMenu(menu, i + 9);
+            assert_eq!(GetMenuItemCount(formats), 3);
+            for j in 0..3 {
+                assert_eq!(GetMenuItemID(formats, j), (9 + i + j * 2) as u32);
+            }
+        }
+        DestroyMenu(menu);
     }
 }

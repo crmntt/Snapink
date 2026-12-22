@@ -149,7 +149,7 @@ impl App {
             for m in &s.marks {
                 let mut mark = m.clone();
                 mark.offset((s.view.0, s.view.1));
-                mark.draw(&canvas, None);
+                mark.draw(&canvas, &d.image, None);
             }
             canvas
         });
@@ -158,6 +158,7 @@ impl App {
             original: s.view,
             preview,
         });
+        self.targets.hover = None;
         if handle == Handle::New {
             d.start = None;
             ReleaseCapture();
@@ -175,6 +176,67 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hover_click_or_drag() {
+        let mut a = App::new();
+        let image = Canvas::new(960, 560);
+        image.panel((0, 0, 960, 560), 0x6d7490, 0);
+        let rear = Target {
+            rect: (130, 80, 520, 360),
+            hw: null_mut(),
+            pid: 0,
+        };
+        let front = Target {
+            rect: (410, 160, 440, 320),
+            hw: null_mut(),
+            pid: 0,
+        };
+        image.panel(rear.rect, 0xf3f4ff, 0);
+        image.panel(front.rect, 0x191a26, 0);
+        a.targets.windows = vec![front, rear];
+        let mut shade = image.crop((0, 0, 960, 560));
+        shade.darken();
+        a.shade = Some(shade);
+        a.desktop = Some(Desktop {
+            image,
+            frame: Canvas::new(960, 560),
+            origin: (0, 0),
+            picker: false,
+            start: None,
+            end: (0, 0),
+        });
+        unsafe {
+            let out = Canvas::new(960, 560);
+            // Simulate only selector input. All pixels and window bounds are synthetic.
+            a.overlay = window("Snapink hover test", WS_POPUP, WS_EX_TOOLWINDOW);
+            a.select_input(WM_MOUSEMOVE, 0, (500, 270));
+            assert_eq!(a.targets.hover, Some(front));
+            a.select_input(WM_MOUSEMOVE, 0, (150, 200));
+            assert_eq!(a.targets.hover, Some(rear));
+            a.paint_overlay(out.dc);
+            assert_eq!(out.pixel((200, 300)), 0xf3f4ff);
+            assert_ne!(out.pixel((800, 300)), 0x191a26);
+            a.pending = Some(Mode::Video);
+            a.shade = None;
+            a.paint_overlay(out.dc);
+            assert_eq!(out.pixel((800, 300)), 0x191a26);
+            a.pending = None;
+            a.select_input(WM_LBUTTONDOWN, 0, (150, 200));
+            a.select_input(WM_LBUTTONUP, 0, (152, 199));
+            assert_eq!(a.shot.as_ref().unwrap().view, rear.rect);
+            a.begin_adjust(Handle::New, (0, 0));
+            a.select_input(WM_LBUTTONDOWN, 0, (600, 300));
+            a.select_input(WM_MOUSEMOVE, 0, (500, 250));
+            assert!(a.targets.hover.is_none());
+            a.select_input(WM_LBUTTONUP, 0, (280, 140));
+            assert_eq!(a.shot.as_ref().unwrap().view, (280, 140, 320, 160));
+            a.begin_adjust(Handle::New, (0, 0));
+            a.select_input(WM_LBUTTONDOWN, 0, (500, 270));
+            a.select_input(WM_LBUTTONUP, 0, (500, 270));
+            assert_eq!(a.shot.as_ref().unwrap().view, front.rect);
+            DestroyWindow(a.overlay);
+        }
+    }
     #[test]
     fn handles_follow_the_pointer_without_shifting_the_opposite_edge() {
         let rect = (30, 40, 100, 80);
@@ -225,5 +287,127 @@ mod tests {
             Handle::New.rect(rect, limits, (20, 10), limits),
             (20, 10, 180, 170)
         );
+    }
+}
+
+// A frozen screenshot needs the window stack from the same instant, before
+// the foreground overlay covers the desktop. All bounds use image pixels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Target {
+    pub rect: Box4,
+    hw: HWND,
+    pid: u32,
+}
+impl Target {
+    pub unsafe fn process(self) -> Option<u32> {
+        let mut pid = 0;
+        GetWindowThreadProcessId(self.hw, &mut pid);
+        (pid != 0 && pid == self.pid && pid != std::process::id()).then_some(pid)
+    }
+}
+
+#[derive(Default)]
+pub struct Targets {
+    windows: Vec<Target>,
+    pub hover: Option<Target>,
+    pub focused: Option<Target>,
+    names: std::collections::HashMap<u32, String>,
+}
+impl Targets {
+    pub unsafe fn snapshot((ox, oy, w, h): Box4) -> Self {
+        unsafe extern "system" fn visit(hw: HWND, data: LPARAM) -> i32 {
+            let targets = &mut *(data as *mut Vec<Target>);
+            let mut pid = 0;
+            GetWindowThreadProcessId(hw, &mut pid);
+            if pid == 0
+                || pid == std::process::id()
+                || IsWindowVisible(hw) == 0
+                || IsIconic(hw) != 0
+                || GetWindowLongW(hw, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+                    != 0
+                || hw == GetShellWindow()
+            {
+                return 1;
+            }
+            let mut class = [0; 128];
+            let len = GetClassNameW(hw, class.as_mut_ptr(), class.len() as i32);
+            if matches!(
+                String::from_utf16_lossy(&class[..len as usize]).as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "tooltips_class32"
+                    | "#32768"
+            ) {
+                return 1;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(hw, DWMWA_CLOAKED as _, (&mut cloaked as *mut u32).cast(), 4);
+            if cloaked != 0 {
+                return 1;
+            }
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(
+                hw,
+                DWMWA_EXTENDED_FRAME_BOUNDS as _,
+                (&mut r as *mut RECT).cast(),
+                size_of::<RECT>() as _,
+            ) < 0
+                && GetWindowRect(hw, &mut r) == 0
+            {
+                return 1;
+            }
+            targets.push(Target {
+                rect: (r.left, r.top, r.right, r.bottom),
+                hw,
+                pid,
+            });
+            1
+        }
+        let mut windows: Vec<Target> = Vec::new();
+        EnumWindows(Some(visit), (&mut windows as *mut Vec<Target>) as LPARAM);
+        windows.retain_mut(|target| {
+            let (l, t, r, b) = target.rect;
+            let (x, y) = ((l - ox).max(0), (t - oy).max(0));
+            let (width, height) = ((r - ox).min(w) - x, (b - oy).min(h) - y);
+            target.rect = (x, y, width, height);
+            width >= 8 && height >= 8
+        });
+        let foreground = GetForegroundWindow();
+        let focused = windows.iter().copied().find(|t| t.hw == foreground);
+        Self {
+            windows,
+            focused,
+            ..Default::default()
+        }
+    }
+    pub fn at(&self, p: Pt) -> Option<Target> {
+        self.windows.iter().copied().find(|t| inside(t.rect, p))
+    }
+    pub fn point(&mut self, p: Pt) -> bool {
+        let old = self.hover;
+        self.hover = self.at(p);
+        old != self.hover
+    }
+    pub fn update_drag(&mut self, from: Pt, to: Pt) {
+        // A few pixels of hand jitter still count as a click. Once a drag
+        // starts, returning to the origin must never snap to a whole window.
+        if from.0.abs_diff(to.0) >= 4 || from.1.abs_diff(to.1) >= 4 {
+            self.hover = None;
+        }
+    }
+    pub fn source(&self, rect: Box4) -> Option<Target> {
+        self.hover
+            .or_else(|| self.at((rect.0 + rect.2 / 2, rect.1 + rect.3 / 2)))
+    }
+    pub unsafe fn audio_label(&mut self, rect: Box4) -> &str {
+        let Some(t) = self.source(rect) else {
+            return "Select an app for audio";
+        };
+        self.names.entry(t.pid).or_insert_with(|| {
+            let name = output::process_name(t.pid).unwrap_or_else(|| "Selected app".into());
+            format!("Audio · {}", name.chars().take(23).collect::<String>())
+        })
     }
 }

@@ -4,9 +4,11 @@
   <a href="https://github.com/crmntt/Snapink/releases/latest/download/Snapink.exe"><img src="docs/media/download.svg" alt="Download Snapink for Windows x64" width="320"></a>
 </p>
 
-Run `Snapink.exe` directly. For GIF and MP4 recording, add FFmpeg to your `PATH`. [Release notes and checksum](https://github.com/crmntt/Snapink/releases/latest)
+Run `Snapink.exe` directly. For GIF, animated WebP and MP4 recording, add FFmpeg to your `PATH`. Turn on **App audio** to include sound from the selected app in MP4 recordings. [Release notes and checksum](https://github.com/crmntt/Snapink/releases/latest)
 
-Press <kbd>Print Screen</kbd> and drag. Draw arrows, number steps or add text right on the screen. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to **copy and save**.
+Press <kbd>Print Screen</kbd> and click a window or drag a region. Draw arrows, number steps, erase strokes or blur an area right on the screen. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to **copy and save**.
+
+Press <kbd>Alt</kbd> + <kbd>Print Screen</kbd> and drag to **copy text**. [PaddleOCR Mobile](docs/guide.md#copy-text-with-ocr) runs locally after a one-time 13 MB download.
 
 ![Selecting a sunset, pointing out the birds, adding a caption and saving the capture](docs/media/capture.gif)
 
@@ -14,7 +16,7 @@ Press <kbd>Print Screen</kbd> and drag. Draw arrows, number steps or add text ri
 
 | Capture from the tray | Customize your shortcuts |
 | :--- | :--- |
-| [![Snapink home with screenshot, GIF, MP4 and color picker controls](docs/media/home.png)](docs/media/home.png) | [![Snapink settings with auto-save enabled](docs/media/settings.png)](docs/media/settings.png) |
+| [![Snapink home with screenshot, GIF, WebP, MP4 and color picker controls](docs/media/home.png)](docs/media/home.png) | [![Snapink settings with auto-save enabled](docs/media/settings.png)](docs/media/settings.png) |
 
 ## Build from source
 

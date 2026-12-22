@@ -4,13 +4,10 @@ use windows::{
     core::{IInspectable, Result, HSTRING},
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
-    UI::Notifications::{
-        NotificationSetting, ToastFailedEventArgs, ToastNotification, ToastNotificationManager,
-    },
+    UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager},
 };
 const ID: &str = "Snapink.Desktop";
 pub const OPEN: u32 = WM_APP + 7;
-pub const FAILED: u32 = WM_APP + 8;
 
 pub fn initialize() {
     unsafe {
@@ -24,8 +21,7 @@ pub fn saved_title(copied: Option<bool>) -> &'static str {
         None => "Screenshot saved",
     }
 }
-fn xml(path: &Path, copied: Option<bool>) -> Option<String> {
-    let title = saved_title(copied);
+fn image_uri(path: &Path) -> Option<String> {
     let mut uri = String::from("file:///");
     let file = path.to_str()?.replace('\\', "/");
     if !file.as_bytes().get(1).is_some_and(|&b| b == b':') {
@@ -38,6 +34,13 @@ fn xml(path: &Path, copied: Option<bool>) -> Option<String> {
             uri.push_str(&format!("%{b:02X}"))
         }
     }
+    Some(uri)
+}
+fn xml(path: &Path, title: &str, image: Option<&Path>) -> Option<String> {
+    let hero = image
+        .and_then(image_uri)
+        .map(|uri| format!(r#"<image placement="hero" src="{uri}" alt="Capture"/>"#))
+        .unwrap_or_default();
     let name = path
         .file_name()?
         .to_string_lossy()
@@ -45,10 +48,19 @@ fn xml(path: &Path, copied: Option<bool>) -> Option<String> {
         .replace('<', "&lt;")
         .replace('>', "&gt;");
     Some(format!(
-        r#"<toast><visual><binding template="ToastGeneric"><text>{title}</text><text>{name}</text><image placement="hero" src="{uri}" alt="Screenshot"/></binding></visual><audio silent="true"/></toast>"#
+        r#"<toast><visual><binding template="ToastGeneric"><text>{title}</text><text>{name}</text>{hero}</binding></visual><audio silent="true"/></toast>"#
     ))
 }
-fn send(body: &str, hw: usize, sequence: usize) -> Result<Option<ToastNotification>> {
+fn send(body: &str, tag: &str, hw: usize, sequence: usize) -> Result<Option<ToastNotification>> {
+    if settings::write(
+        r"Software\Classes\AppUserModelId\Snapink.Desktop",
+        "DisplayName",
+        Some("Snapink"),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(ID))?;
     // Windows may return ERROR_NOT_FOUND until the first notification is delivered.
     if notifier
@@ -60,7 +72,7 @@ fn send(body: &str, hw: usize, sequence: usize) -> Result<Option<ToastNotificati
     let doc = XmlDocument::new()?;
     doc.LoadXml(&HSTRING::from(body))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
-    toast.SetTag(&HSTRING::from("latest"))?;
+    toast.SetTag(&HSTRING::from(tag))?;
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, _| {
             if hw != 0 {
@@ -71,38 +83,99 @@ fn send(body: &str, hw: usize, sequence: usize) -> Result<Option<ToastNotificati
             Ok(())
         },
     ))?;
-    toast.Failed(
-        &TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, _| {
-            if hw != 0 {
-                unsafe {
-                    PostMessageW(hw as HWND, FAILED, sequence, 0);
-                }
-            }
-            Ok(())
-        }),
-    )?;
     notifier.Show(&toast)?;
     Ok(Some(toast))
 }
-pub fn show(
-    path: &Path,
-    hw: HWND,
-    sequence: usize,
-    copied: Option<bool>,
-) -> Option<ToastNotification> {
-    let body = xml(path, copied)?;
-    settings::write(
-        r"Software\Classes\AppUserModelId\Snapink.Desktop",
-        "DisplayName",
-        Some("Snapink"),
-    )
-    .ok()?;
-    send(&body, hw as usize, sequence).ok().flatten()
+pub fn update(v: &semver::Version) {
+    let link = updates::RELEASES;
+    let _ = send(
+        &format!(
+            r#"<toast activationType="protocol" launch="{link}"><visual><binding template="ToastGeneric"><text>Snapink v{v} available</text><text>View the release on GitHub</text></binding></visual><audio silent="true"/></toast>"#
+        ),
+        "updates",
+        0,
+        0,
+    );
+}
+pub fn ocr(message: &str) {
+    // Only status messages, never recognized text, enter notification history.
+    let _ = send(
+        &format!(
+            r#"<toast><visual><binding template="ToastGeneric"><text>Snapink OCR</text><text>{message}</text></binding></visual><audio silent="true"/></toast>"#
+        ),
+        "ocr",
+        0,
+        0,
+    );
+}
+pub fn color(col: u32) {
+    let _ = send(
+        &format!(
+            r#"<toast><visual><binding template="ToastGeneric"><text>Color copied</text><text>#{col:06X}</text></binding></visual><audio silent="true"/></toast>"#
+        ),
+        "color",
+        0,
+        0,
+    );
+}
+
+// MP4 and animated images aren't reliable toast hero sources. Keep one
+// small PNG for the latest recording, with a text-only toast on failure.
+fn poster(thumb: &Canvas) -> Option<PathBuf> {
+    #[cfg(test)]
+    let dir = std::env::current_dir().ok()?.join("target");
+    #[cfg(not(test))]
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Snapink");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("recording-preview.png");
+    let mut png = png::Encoder::new(
+        std::fs::File::create(&path).ok()?,
+        thumb.w as _,
+        thumb.h as _,
+    );
+    png.set_color(png::ColorType::Rgb);
+    png.set_compression(png::Compression::Fast);
+    let mut out = png.write_header().ok()?;
+    out.write_image_data(&thumb.rgb()).ok()?;
+    out.finish().ok()?;
+    Some(path)
+}
+impl App {
+    pub fn notify_saved(&mut self, path: PathBuf, thumb: Canvas, recording: bool) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.banner = None;
+        if self.prefs.native {
+            let title = if recording {
+                "Recording saved"
+            } else {
+                saved_title(self.copied)
+            };
+            let image = if recording {
+                poster(&thumb)
+            } else {
+                Some(path.clone())
+            };
+            self.banner = xml(&path, title, image.as_deref()).and_then(|body| {
+                send(&body, "latest", self.main as usize, self.sequence)
+                    .ok()
+                    .flatten()
+            });
+        }
+        self.last = Some((path, thumb));
+    }
 }
 
 #[test]
 fn uri_and_xml() {
-    let data = xml(Path::new(r"C:\My #1\A & B (2).png"), Some(true)).unwrap();
+    let path = Path::new(r"C:\My #1\A & B (2).png");
+    let data = xml(path, saved_title(Some(true)), Some(path)).unwrap();
+    let video = xml(Path::new("clip.mp4"), "Recording saved", Some(path)).unwrap();
+    assert!(
+        video.contains("Recording saved") && video.contains("clip.mp4") && video.contains(".png")
+    );
+    assert!(!xml(path, "Recording saved", None)
+        .unwrap()
+        .contains("<image"));
     assert!(data.contains("Copied and saved"));
     assert!(data.contains("file:///C:/My%20%231/A%20%26%20B%20%282%29.png"));
     assert!(data.contains("A &amp; B (2).png"));
@@ -128,32 +201,22 @@ fn windows_banner() {
         true,
         true,
     );
-    let path = output::save(
-        &std::env::current_dir().unwrap().join("target"),
-        "Snapink preview",
-        false,
-        728,
-        360,
-        &image.rgb(),
-    )
-    .unwrap();
-    settings::write(
-        r"Software\Classes\AppUserModelId\Snapink.Desktop",
-        "DisplayName",
-        Some("Snapink"),
-    )
-    .unwrap();
-    let _toast = send(&xml(&path, None).unwrap(), 0, 0)
-        .unwrap()
-        .expect("Windows notifications disabled");
+    let mut app = App::new();
+    let filename = format!("Test-{}.webp", std::process::id());
+    app.notify_saved(PathBuf::from(&filename), image, true);
+    assert!(app.banner.is_some(), "Windows notifications disabled");
     let history = ToastNotificationManager::History().unwrap();
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(150));
         let items = history.GetHistoryWithId(&HSTRING::from(ID)).unwrap();
         for item in items {
             let contents = item.Content().unwrap().GetXml().unwrap().to_string();
-            if contents.contains("Snapink%20preview") && contents.contains("hero") {
-                println!("Windows Notification Center accepted the screenshot image URI.");
+            if contents.contains(&filename)
+                && contents.contains("recording-preview.png")
+                && contents.contains("hero")
+                && contents.contains("Recording saved")
+            {
+                println!("Windows Notification Center accepted the recording banner and preview.");
                 return;
             }
         }

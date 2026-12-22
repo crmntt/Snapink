@@ -49,6 +49,9 @@ pub unsafe fn app_name(p: Pt, overlay: HWND) -> String {
         }
     }
     GetWindowThreadProcessId(hw, &mut pid);
+    process_name(pid).unwrap_or_else(|| "Screenshot".into())
+}
+pub unsafe fn process_name(pid: u32) -> Option<String> {
     let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if !proc.is_null() {
         let mut buf = vec![0; 32768];
@@ -58,11 +61,11 @@ pub unsafe fn app_name(p: Pt, overlay: HWND) -> String {
         if ok != 0 {
             let name = String::from_utf16_lossy(&buf[..n as usize]);
             if let Some(s) = Path::new(&name).file_stem() {
-                return s.to_string_lossy().chars().take(100).collect();
+                return Some(s.to_string_lossy().chars().take(100).collect());
             }
         }
     }
-    "Screenshot".into()
+    None
 }
 #[cfg(test)]
 pub fn save(dir: &Path, name: &str, jpg: bool, w: u32, h: u32, data: &[u8]) -> io::Result<PathBuf> {

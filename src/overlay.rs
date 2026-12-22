@@ -1,6 +1,6 @@
 use super::*;
 use windows_sys::Win32::System::Memory::*;
-pub(super) unsafe fn copy_hex(owner: HWND, value: &str) -> bool {
+pub(super) unsafe fn copy_text(owner: HWND, value: &str) -> bool {
     let data = wide(value);
     let mem = GlobalAlloc(GMEM_MOVEABLE, data.len() * 2);
     if mem.is_null() {
@@ -106,25 +106,36 @@ impl App {
     pub unsafe fn open_palette(&mut self) {
         let recent = &self.prefs.styles.colors;
         let h = palette::height(recent);
-        if let Some((x, y, _, _)) = self.popup_area(palette::ANCHOR, palette::W, h, h) {
+        if let Some((x, y, _, _)) =
+            self.popup_area(palette::anchor(self.bar_width), palette::W, h, h)
+        {
             let dirty = self.shot.as_ref().is_some_and(|s| s.edit.dirty);
             self.palette = Some(palette::Palette::new((x, y), self.color, dirty, recent))
         }
     }
     fn auto_save_region(&self) -> bool {
-        self.prefs.auto_save && self.pending.is_none() && self.shot.is_none()
+        self.prefs.auto_save && !self.ocr_select && self.pending.is_none() && self.shot.is_none()
     }
     pub unsafe fn edit_region(&mut self, r: Box4) {
         if self.shot.is_none() {
             self.restore_style();
             self.hide_bar = false;
         }
-        self.flyout = false;
-        self.holding = false;
+        self.flyout = None;
+        self.holding = None;
         let d = self.desktop.as_ref().unwrap();
         let (x, y, w, h) = r;
         let center = (x + w / 2, y + h / 2);
-        let name = output::app_name((d.origin.0 + center.0, d.origin.1 + center.1), self.overlay);
+        let name = self
+            .targets
+            .hover
+            .filter(|t| t.rect == r)
+            .and_then(|t| t.process())
+            .and_then(|pid| output::process_name(pid))
+            .unwrap_or_else(|| {
+                output::app_name((d.origin.0 + center.0, d.origin.1 + center.1), self.overlay)
+            });
+        self.targets.hover = None;
         if let Some(s) = &mut self.shot {
             s.reframe(&d.image, r);
             s.name = name;
@@ -143,9 +154,10 @@ impl App {
             });
         }
         let (l, t, mw, mh) = monitor(d.end, d.origin);
-        let available = ((l + mw).min(d.image.w) - l - BAR_W).max(0);
+        self.bar_width = toolbar_width(mw.min(d.image.w));
+        let available = ((l + mw).min(d.image.w) - l - self.bar_width).max(0);
         let margin = 8.min(available / 2);
-        let left = (center.0 - BAR_W / 2).clamp(l + margin, l + available - margin);
+        let left = (center.0 - self.bar_width / 2).clamp(l + margin, l + available - margin);
         let top = if y + h + BAR_H + 20 <= t + mh {
             y + h + 16
         } else if y >= t + BAR_H + 20 {
@@ -171,33 +183,30 @@ impl App {
         let sampling = self.palette.as_ref().is_some_and(|p| p.sample);
         let editing = self.shot.is_some() && self.adjust.is_none();
         let controls = if !sampling && editing && !self.hide_bar {
-            let bar = Canvas::new(BAR_W, BAR_H);
+            let bar = Canvas::new(self.bar_width, BAR_H);
             let tip = self.toolbar(&bar);
             Some((bar, tip))
         } else {
             None
         };
-        let menu = if self.flyout && controls.is_some() {
-            let d = self.desktop.as_ref().unwrap();
-            let (bx, by) = self.bar;
-            let (_, top, _, height) = monitor((bx + 108, by), d.origin);
-            let origin = (
-                bx + 16,
-                if by + BAR_H + 56 <= top + height {
-                    by + BAR_H + 8
-                } else {
-                    by - 52
-                },
-            );
-            Some((self.arrow_menu(origin), origin))
-        } else {
-            None
-        };
+        let menu = self
+            .flyout
+            .filter(|_| controls.is_some())
+            .and_then(|pair| self.tool_menu(pair));
         let Some(d) = self.desktop.as_mut() else {
             return;
         };
         let (w, h) = (d.image.w, d.image.h);
-        let selection = d.selection_rect(self.adjust.as_ref());
+        let snap = self.targets.hover.filter(|_| {
+            !editing
+                && self
+                    .adjust
+                    .as_ref()
+                    .is_none_or(|a| a.handle == selection::Handle::New)
+        });
+        let selection = snap
+            .map(|t| t.rect)
+            .or_else(|| d.selection_rect(self.adjust.as_ref()));
         let frame = &mut d.frame;
         if d.picker || sampling {
             let p = if sampling {
@@ -248,7 +257,9 @@ impl App {
         }
         // Keep a clean desktop and selection behind the controls. Timer frames only
         // composite the strip that can change, even on multi-monitor desktops.
-        if !tick && (!editing || !self.shot.as_ref().is_some_and(|s| s.view == (0, 0, w, h))) {
+        if (!tick || snap.is_some())
+            && (!editing || !self.shot.as_ref().is_some_and(|s| s.view == (0, 0, w, h)))
+        {
             BitBlt(
                 frame.dc,
                 0,
@@ -266,13 +277,13 @@ impl App {
             if !tick {
                 BitBlt(frame.dc, x, y, u, v, s.work.dc, 0, 0, SRCCOPY);
                 frame.selection(s.view);
-                s.highlight(frame);
+                s.highlight(frame.dc);
             }
             if let Some((bar, tip)) = controls {
                 let (bx, by) = self.bar;
                 let mut left = (bx - 260).max(0);
                 let mut top = (by - 76).max(0);
-                let mut right = (bx + BAR_W + 260).min(w);
+                let mut right = (bx + self.bar_width + 260).min(w);
                 let mut bottom = (by + BAR_H + 76).min(h);
                 let popup = if let Some(p) = &self.fonts {
                     Some((p.origin, p.draw(self.mouse)))
@@ -289,7 +300,7 @@ impl App {
                 }
                 let mut patch = frame.crop((left, top, right - left, bottom - top));
                 let phase = self.motion.phase(Track::Bar);
-                for (i, (start, width)) in GROUPS.into_iter().enumerate() {
+                for (i, (start, width)) in groups(self.bar_width).into_iter().enumerate() {
                     let t = motion::ease((phase - i as f32 * 0.085) / 0.83);
                     let offset = ((1. - t) * 8.).round() as i32;
                     patch.fade(
@@ -348,20 +359,53 @@ impl App {
             }
             frame.selection(r);
             let (l, t, mw, mh) = monitor(d.end, d.origin);
-            let bx = (d.end.0 + 18).clamp(l, ((l + mw).min(w) - 136).max(l));
-            let by = if d.end.1 + 52 < t + mh {
-                d.end.1 + 16
+            let audio = self.pending == Some(Mode::Video) && self.prefs.app_audio;
+            let label = if audio {
+                format!("{} × {}   ·   {}", r.2, r.3, self.targets.audio_label(r))
+            } else if snap.is_some() {
+                format!("{} × {}   ·   Click window or drag an area", r.2, r.3)
             } else {
-                d.end.1 - 48
+                format!("{} × {} px", r.2, r.3)
             };
-            frame.bubble((bx, by), 136, &format!("{} × {} px", r.2, r.3));
+            let width = (if audio {
+                360
+            } else if snap.is_some() {
+                324
+            } else {
+                136
+            })
+            .min(mw)
+            .min(w);
+            let (left, top) = if snap.is_some() {
+                // Keep an inset edge visible on maximized and full-screen windows.
+                let (x, y, w, h) = r;
+                let (right, bottom) = (x + w - 1, y + h - 1);
+                frame.line(
+                    &[(x, y), (right, y), (right, bottom), (x, bottom), (x, y)],
+                    0xa58aff,
+                    2,
+                );
+                (x + (w - width) / 2, y + 14)
+            } else {
+                (
+                    d.end.0 + 18,
+                    if d.end.1 + 52 < t + mh {
+                        d.end.1 + 16
+                    } else {
+                        d.end.1 - 48
+                    },
+                )
+            };
+            let bx = left.clamp(l, ((l + mw).min(w) - width).max(l));
+            let by = top.clamp(t, ((t + mh).min(h) - 40).max(t));
+            frame.bubble((bx, by), width, &label);
         } else {
             let (x, y, width, _) = monitor(d.end, d.origin);
             let x = x.clamp(0, w - 1);
             let y = y.clamp(0, (h - 76).max(0));
             let width = width.min(w - x);
             let hint = Canvas::new(300, 44);
-            hint.selection_hint(auto_save);
+            hint.selection_hint(auto_save, self.ocr_select);
             let t = self.motion.value(Track::Hint, 1.);
             let left = (x + width / 2 - 150 - PAD).max(0);
             let top = (y + 32 - PAD - 8).max(0);
@@ -415,11 +459,12 @@ impl App {
             if msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && k == VK_RETURN) {
                 let col = d.image.pixel(d.end);
                 let text = hex(col);
-                if copy_hex(self.main, &text) {
+                if copy_text(self.main, &text) {
                     self.return_to_tray();
                     self.remember(|styles, _| styles.sample(col));
-                    self.color_notice = Some(col);
-                    self.preview(256, 66, 2200);
+                    if self.prefs.native {
+                        notifications::color(col);
+                    }
                     return;
                 } else {
                     self.status = "Retry".into()
@@ -430,7 +475,27 @@ impl App {
             }
             return;
         }
+        let free = self
+            .adjust
+            .as_ref()
+            .is_none_or(|a| a.handle == selection::Handle::New);
+        if free && d.start.is_none() && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN) {
+            let changed = self.targets.point(p);
+            d.end = p;
+            if msg == WM_MOUSEMOVE {
+                if changed {
+                    self.paint(hw);
+                }
+                return;
+            }
+        }
         let p = d.endpoint(p);
+        if let Some(start) = d
+            .start
+            .filter(|_| free && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP))
+        {
+            self.targets.update_drag(start, p);
+        }
         match msg {
             WM_LBUTTONDOWN => {
                 self.motion.reset(self.main);
@@ -445,7 +510,10 @@ impl App {
             WM_LBUTTONUP if d.start.is_some() => {
                 ReleaseCapture();
                 d.end = p;
-                let r = d.selection_rect(self.adjust.as_ref()).unwrap();
+                let snap = self.targets.hover.filter(|_| free);
+                let r = snap
+                    .map(|t| t.rect)
+                    .unwrap_or_else(|| d.selection_rect(self.adjust.as_ref()).unwrap());
                 d.start = None;
                 if r.2 > 1 && r.3 > 1 {
                     self.adjust = None;
@@ -453,9 +521,16 @@ impl App {
                         self.paint(hw);
                         return;
                     }
+                    if self.ocr_select {
+                        let pixels = ocr::image_data(&d.image.crop(r));
+                        self.return_to_tray();
+                        self.start_ocr(pixels);
+                        return;
+                    }
                     if let Some(mode) = self.pending {
                         let area = (d.origin.0 + r.0, d.origin.1 + r.1, r.2, r.3);
-                        self.begin_film(area, mode);
+                        let target = self.targets.source(r);
+                        self.begin_film(area, mode, target);
                         return;
                     }
                     let auto_save = self.auto_save_region();
@@ -471,33 +546,6 @@ impl App {
             }
             _ => (),
         }
-    }
-    pub unsafe fn preview(&mut self, w: i32, h: i32, ms: u32) {
-        let mut p = POINT::default();
-        GetCursorPos(&mut p);
-        let mut m = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as _,
-            ..Default::default()
-        };
-        GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m);
-        self.preview_start((m.rcWork.right - w - 18, m.rcWork.bottom - h - 18));
-        SetWindowRgn(
-            self.toast,
-            CreateRoundRectRgn(0, 0, w + 1, h + 1, 28, 28),
-            0,
-        );
-        SetWindowPos(
-            self.toast,
-            HWND_TOPMOST,
-            m.rcWork.right - w - 18,
-            m.rcWork.bottom - h - 18,
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        self.paint(self.toast);
-        self.preview_step(false);
-        SetTimer(self.toast, 2, ms, None);
     }
 }
 unsafe fn present_patch(dc: HDC, base: &Canvas, patch: &Canvas, (x, y): Pt, tick: bool) {
@@ -519,7 +567,7 @@ fn exact_color() {
 #[test]
 fn preview_on_light_and_dark() {
     // Render the native overlay over generated content without reading the desktop.
-    let (w, h) = (920, 470);
+    let (w, h) = (1000, 470);
     let mut app = App::new();
     let r = (164, 62, 592, 224);
     let image = Canvas::new(w, h);
@@ -540,12 +588,14 @@ fn preview_on_light_and_dark() {
         end: (756, 286),
     });
     unsafe { app.edit_region(r) }
-    app.bar = (105, 306);
+    app.bar = ((w - app.bar_width) / 2, 306);
+    app.prefs.styles.outline.enabled = true;
     let s = app.shot.as_mut().unwrap();
     s.marks.push(Mark {
         font: editor::default_font(),
         tool: Tool::Arrow,
         pts: vec![(148, 142), (228, 79)],
+        outline: app.prefs.styles.outline,
         color: COLORS[0],
         size: 5,
         text: vec![],
@@ -566,6 +616,50 @@ fn preview_on_light_and_dark() {
             .unwrap()
             .display()
     );
+    // Flyouts have to remain reachable even with the toolbar against an edge.
+    let menus = Canvas::new(650, 150);
+    for (i, pair) in TOOL_PAIRS.into_iter().enumerate() {
+        app.bar = if i == 2 {
+            (w - app.bar_width, h - BAR_H)
+        } else {
+            (0, 0)
+        };
+        app.tool = pair[0];
+        app.flyout = Some(pair);
+        unsafe { app.paint_overlay(out.dc) }
+        for tool in pair {
+            let (x, y, bw, bh) = app
+                .buttons
+                .iter()
+                .find(|(_, act)| *act == Action::ToolChoice(tool))
+                .unwrap()
+                .0;
+            assert!(x >= 0 && x + bw <= w && y >= 0 && y + bh <= h);
+            assert!(y >= app.bar.1 + BAR_H || y + bh <= app.bar.1);
+        }
+        if i != 1 {
+            let x = app.bar.0;
+            let y = if i == 0 { 0 } else { h - 150 };
+            menus.blit(
+                &out.crop((x, y, 325, 150)),
+                (if i == 0 { 0 } else { 325 }, 0, 325, 150),
+            );
+        }
+    }
+    println!(
+        "{}",
+        output::save(
+            &dir,
+            "tool-menus",
+            false,
+            menus.w as _,
+            menus.h as _,
+            &menus.rgb()
+        )
+        .unwrap()
+        .display()
+    );
+    app.flyout = None;
     app.hide_bar = true;
     unsafe { app.paint_overlay(out.dc) }
     assert_eq!(
@@ -578,7 +672,7 @@ fn preview_on_light_and_dark() {
             .rgb()
     );
     app.hide_bar = false;
-    app.bar = (w - BAR_W, h - BAR_H);
+    app.bar = (w - app.bar_width, h - BAR_H);
     app.mouse = (app.bar.0 + 40, app.bar.1 + 20);
     unsafe { app.paint_overlay(out.dc) }
     assert_eq!(app.shot.as_ref().unwrap().work.rgb(), saved);
@@ -604,13 +698,14 @@ fn palette_overlay() {
         end: (760, 380),
     });
     unsafe { app.edit_region((0, 0, w, h)) }
-    app.bar = ((w - BAR_W) / 2, 360);
+    app.bar = ((w - app.bar_width) / 2, 360);
     app.color = 0x7254e6;
     let s = app.shot.as_mut().unwrap();
     let mark = Mark {
         tool: Tool::Step,
         font: editor::default_font(),
         pts: vec![(148, 225), (222, 147)],
+        outline: OutlineStyle::default(),
         color: 0x7254e6,
         size: 5,
         text: vec![49],
@@ -660,7 +755,7 @@ fn palette_overlay() {
         .unwrap()
         .display()
     );
-    for bar in [(0, 0), (w - BAR_W, h - BAR_H)] {
+    for bar in [(0, 0), (w - app.bar_width, h - BAR_H)] {
         app.bar = bar;
         unsafe { app.open_palette() }
         let (x, y) = app.palette.as_ref().unwrap().origin;

@@ -3,8 +3,33 @@ use super::*;
 pub const COLOR_COUNT: usize = 8;
 pub const FONT_COUNT: usize = 6;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutlineStyle {
+    pub enabled: bool,
+    pub color: Option<u32>,
+    pub width: Option<i32>,
+}
+impl OutlineStyle {
+    pub const MAX_WIDTH: i32 = 8;
+    pub fn contrast(ink: u32) -> u32 {
+        let lum = (ink >> 16) * 299 + ((ink >> 8) & 255) * 587 + (ink & 255) * 114;
+        if lum > 150000 {
+            0x151622
+        } else {
+            WHITE
+        }
+    }
+    pub fn auto_width(tool: Tool, size: i32, font: &LOGFONTW) -> i32 {
+        if tool == Tool::Text {
+            ((font.lfHeight.abs() + 8) / 16).clamp(1, 6)
+        } else {
+            (1 + size / 4).clamp(1, 4)
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Styles {
+    pub outline: OutlineStyle,
     pub colors: Vec<u32>,
     pub faces: Vec<String>,
     color: u32,
@@ -18,6 +43,7 @@ impl Default for Styles {
     fn default() -> Self {
         let font = editor::default_font();
         Self {
+            outline: OutlineStyle::default(),
             colors: vec![],
             faces: vec![],
             color: COLORS[0],
@@ -47,12 +73,17 @@ impl Styles {
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "{} {} {} {} {:06X}\n{}\n{}",
+            "{} {} {} {} {:06X} {} {} {}\n{}\n{}",
             self.px,
             self.weight,
             self.italic,
             self.width,
             self.color,
+            u8::from(self.outline.enabled),
+            self.outline
+                .color
+                .map_or_else(|| "auto".into(), |c| format!("{c:06X}")),
+            self.outline.width.unwrap_or(0),
             colors,
             self.faces.join("\n")
         )
@@ -77,6 +108,13 @@ impl Styles {
         if let Some(color) = settings.next().and_then(rgb) {
             style.color = color
         }
+        // Older preferences end the first line at the ink color.
+        style.outline.enabled = settings.next() == Some("1");
+        style.outline.color = settings.next().and_then(rgb);
+        style.outline.width = settings
+            .next()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| (1..=OutlineStyle::MAX_WIDTH).contains(v));
         for c in lines
             .next()
             .unwrap_or_default()
@@ -139,6 +177,13 @@ impl Styles {
 }
 
 impl App {
+    pub fn outline_style(&self) -> OutlineStyle {
+        self.shot
+            .as_ref()
+            .and_then(|s| s.active.as_ref())
+            .filter(|m| !m.tool.effect())
+            .map_or(self.prefs.styles.outline, |m| m.outline)
+    }
     pub fn load_preferences(&mut self) {
         self.prefs = settings::Preferences::load();
         if !self.prefs.styles.faces.is_empty() {
@@ -171,7 +216,9 @@ impl App {
         let Some(s) = &mut self.shot else { return };
         let Some(m) = &s.active else { return };
         let text = m.tool == Tool::Text;
-        let used = (s.edit.index.is_none() || s.edit.dirty) && (!text || !m.text.is_empty());
+        let used = !m.tool.effect()
+            && (s.edit.index.is_none() || s.edit.dirty)
+            && (!text || !m.text.is_empty());
         let (font, size, color) = (m.font, m.size, m.color);
         s.finish();
         if used {
@@ -192,6 +239,21 @@ fn ordered_and_bounded() {
     let mut styles = Styles::default();
     assert_eq!(Styles::decode(""), styles);
     assert_eq!(Styles::decode("9999 9 7 0 FFFFFF0\nABCDEF0\n@bad"), styles);
+    let old = Styles::decode("32 600 0 4 AABBCC\nFF0000\nGeorgia");
+    assert_eq!(old.outline, OutlineStyle::default());
+    let legacy = Styles::decode("32 600 0 4 AABBCC 1");
+    assert!(
+        legacy.outline.enabled && legacy.outline.color.is_none() && legacy.outline.width.is_none()
+    );
+    let bad = Styles::decode("32 600 0 4 AABBCC 0 INVALID 99");
+    assert_eq!(bad.outline, OutlineStyle::default());
+    assert_eq!(old.color, 0xaabbcc);
+    assert_eq!(old.faces, ["Georgia"]);
+    styles.outline = OutlineStyle {
+        enabled: true,
+        color: Some(0x001234),
+        width: Some(6),
+    };
     for i in 0..12 {
         styles.font(fonts::family(editor::default_font(), &format!("Font {i}")));
         styles.ink(i)
