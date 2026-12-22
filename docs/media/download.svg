@@ -1,16 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="320" height="50" viewBox="0 0 320 50" role="img" aria-labelledby="title">
-  <title id="title">Download Snapink for Windows x64</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="50" viewBox="0 0 270 50" role="img" aria-labelledby="title">
+  <title id="title">Download the Snapink installer for Windows x64</title>
   <defs>
     <linearGradient id="violet" x2="1" y2="1">
       <stop stop-color="#7851ef"/>
       <stop offset="1" stop-color="#5936cb"/>
     </linearGradient>
   </defs>
-  <rect width="320" height="50" rx="13" fill="url(#violet)"/>
+  <rect width="270" height="50" rx="13" fill="url(#violet)"/>
   <path d="M28 14v15m-7-7 7 7 7-7M18 30v5h20v-5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="247" y="8" width="64" height="34" rx="8" fill="#1b1249" opacity=".48"/>
+  <rect x="206" y="8" width="55" height="34" rx="8" fill="#1b1249" opacity=".48"/>
   <g fill="white" font-family="Segoe UI, Arial, sans-serif" font-weight="700">
-    <text x="53" y="31" font-size="16">Download for Windows</text>
-    <text x="279" y="30" font-size="15" text-anchor="middle">x64</text>
+    <text x="50" y="31" font-size="16">Windows installer</text>
+    <text x="233" y="30" font-size="15" text-anchor="middle">x64</text>
   </g>
 </svg>

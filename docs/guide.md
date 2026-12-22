@@ -1,6 +1,11 @@
 # Snapink guide
 
-Keep `Snapink.exe` in a writable folder and run it once. Search for **Snapink** in the Windows Start menu to open the home screen. The shortcut belongs to your Windows account and points to that EXE. If you delete the shortcut, you can restore it by running `.\Snapink.exe --register-start-menu` in PowerShell from the app folder.
+## Installing Snapink
+
+- **[Windows installer](https://github.com/crmntt/Snapink/releases/latest/download/Snapink-Setup.exe)** — Quit any running copy from the tray, then run `Snapink-Setup.exe`. Setup installs to `%LOCALAPPDATA%\Programs\Snapink` for your account, adds a Start menu shortcut and lets you choose whether Snapink should start in the tray at sign-in. You can remove it from **Windows Settings → Apps → Installed apps**. Your preferences and saved captures are kept.
+- **[Portable EXE](https://github.com/crmntt/Snapink/releases/latest/download/Snapink.exe)** — Keep `Snapink.exe` in a writable folder and run it directly. It creates a Start menu shortcut on first launch and uses the same Windows account preferences as the installed version.
+
+Search for **Snapink** in the Windows Start menu to open the home screen. Both versions share a single shortcut. If you delete it, run `.\Snapink.exe --register-start-menu` in PowerShell from your preferred app folder to restore it.
 
 Look for the purple capture icon in the system tray, including the hidden icons menu. Left-click it to open Snapink. Right-click for **Capture**, **Tools**, **Record** and **Snapink**. Choose a region or full screen under **Record**, then select MP4, GIF or WebP. Closing or minimizing the home window returns to the tray. Launching the executable again opens the existing app.
 
@@ -97,13 +102,22 @@ Annotations stay aligned with the screen. Shrinking the area hides marks outside
 
 The **Copy** button and Ctrl+C in the editor copy the finished image and save one file using the same settings as **Save**. If the clipboard is busy, Snapink still saves the image and reports the clipboard issue. Ctrl+C inside the color panel only copies the hex code.
 
-Choose PNG or JPG on the home screen, or click the format button in the toolbar to switch for the session. Snapink saves full-resolution images under the selected folder in YYYY-MM-DD using the executable name of the window at the selection center, falling back to Screenshot if unavailable. Repeated names get suffixes such as (2). Click the Windows banner to open the file while Snapink is running.
+Choose PNG or JPG on the home screen, or click the format button in the toolbar to switch for the session. Snapink saves full-resolution images under the selected folder in YYYY-MM-DD using the executable name of the window at the selection center, falling back to Screenshot if unavailable. Repeated names get suffixes such as (2).
 
 If a shortcut is busy, use the tray menu. Check whether Windows or another capture app already uses Print Screen. Edit the global shortcuts in Settings to avoid conflicts.
 
 ## Development
 
-Build with Rust for Windows using cargo build --release --locked. Run cargo test for geometry, rendering, color and encoding checks. Run cargo test window_flow -- --ignored --nocapture for a brief tray, hotkey, overlay and preview test with generated pixels. Test images stay under target. The ignored preferences_roundtrip test uses an isolated test registry key. The ignored windows_banner test sends a generated image and checks Notification Center.
+To package the Windows x64 installer, install [Inno Setup 7](https://jrsoftware.org/isdl.php) and put `ISCC.exe` on your PATH. From the repository root, run the following in PowerShell.
+
+```powershell
+cargo build --release --locked
+ISCC.exe packaging\Snapink.iss
+```
+
+Publish both `target\release\Snapink-Setup.exe` and `target\release\Snapink.exe` on each GitHub release. The app updater uses the standalone EXE. Run `.\packaging\test-setup.ps1` to exercise setup and removal with a separate test directory, shortcut and registry entries.
+
+Run cargo test for geometry, rendering, color and encoding checks. Run cargo test window_flow -- --ignored --nocapture for a brief tray, hotkey, overlay and preview test with generated pixels. Test images stay under target. The ignored preferences_roundtrip test uses an isolated test registry key. The ignored windows_banner test sends a generated image and checks Notification Center.
 
 Run `cargo test --offline encoder_flow -- --ignored --nocapture` with FFmpeg on PATH to encode and decode generated footage. Set `SNAPINK_TEST_RECORDER=1` for the native window_flow test to include the recording controls and outline with generated frames. The ignored github_release test queries the public GitHub API.
 

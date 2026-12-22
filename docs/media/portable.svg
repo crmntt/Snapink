@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="50" viewBox="0 0 270 50" role="img" aria-labelledby="title">
+  <title id="title">Download the portable Snapink EXE for Windows x64</title>
+  <rect x=".75" y=".75" width="268.5" height="48.5" rx="12" fill="#242331" stroke="#706194" stroke-width="1.5"/>
+  <path d="M28 14v15m-7-7 7 7 7-7M18 30v5h20v-5" fill="none" stroke="#c3afff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="206" y="8" width="55" height="34" rx="8" fill="#41375d"/>
+  <g fill="white" font-family="Segoe UI, Arial, sans-serif" font-weight="700">
+    <text x="57" y="31" font-size="16">Portable EXE</text>
+    <text x="233" y="30" font-size="15" text-anchor="middle">x64</text>
+  </g>
+</svg>
