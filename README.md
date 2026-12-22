@@ -6,6 +6,8 @@
 
 Run `Snapink.exe` directly. For GIF, animated WebP and MP4 recording, add FFmpeg to your `PATH`. Turn on **App audio** to include sound from the selected app in MP4 recordings. [Release notes and checksum](https://github.com/crmntt/Snapink/releases/latest)
 
+From v0.2.1 onward, click **Update** in Snapink or the tray menu to download the next release and restart. [Updating Snapink](docs/guide.md#updating-snapink)
+
 Press <kbd>Print Screen</kbd> and click a window or drag a region. Draw arrows, number steps, erase strokes or blur an area right on the screen. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to **copy and save**.
 
 Press <kbd>Alt</kbd> + <kbd>Print Screen</kbd> and drag to **copy text**. [PaddleOCR Mobile](docs/guide.md#copy-text-with-ocr) runs locally after a one-time 13 MB download.

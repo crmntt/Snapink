@@ -12,6 +12,7 @@ mod motion;
 mod notifications;
 use motion::{tint, Track};
 mod http;
+mod installer;
 mod ocr;
 mod output;
 mod recorder;
@@ -629,8 +630,20 @@ impl App {
             self.poll_ocr();
             return;
         }
-        if hw == self.main && msg == updates::READY {
+        if hw == self.main && msg == WM_TIMER && m.wParam == updates::POLL {
             self.finish_update();
+            return;
+        }
+        if hw == self.main && msg == updates::INSTALL {
+            if self.updates.available.is_some() && self.updates.banner.is_some() {
+                self.check_update(true);
+            }
+            return;
+        }
+        if hw == self.main && msg == updates::SHOW && !self.update_busy() {
+            self.settings = true;
+            self.status.clear();
+            self.show();
             return;
         }
         if hw == self.main && msg == WM_TIMER && m.wParam == updates::CHECK {
@@ -1249,6 +1262,7 @@ impl App {
 }
 fn main() {
     unsafe {
+        let restarted = installer::finish_restart();
         let tray_launch = std::env::args_os().any(|s| s == "--tray");
         if std::env::args_os().any(|s| s == "--enable-startup") {
             if let Err(e) = settings::startup(true) {
@@ -1301,6 +1315,12 @@ fn main() {
         a.register_keys();
         a.tray(NIM_ADD, "");
         a.start_updates();
+        if restarted && !tray_launch {
+            a.settings = true;
+            a.updates.message =
+                concat!("Updated to Snapink v", env!("CARGO_PKG_VERSION"), ".").into();
+            a.show();
+        }
         SendMessageW(a.main, WM_SETICON, ICON_SMALL as _, a.icon as _);
         SendMessageW(a.main, WM_SETICON, ICON_BIG as _, a.icon as _);
         if a.hot.contains(&false) {

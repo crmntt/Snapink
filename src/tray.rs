@@ -89,6 +89,8 @@ impl App {
                 102 => "Paused   ·   Right-click for controls".into(),
                 _ => s.label(),
             }
+        } else if self.updates.installing() && self.saving.is_none() {
+            format!("Updating Snapink   {level}%")
         } else {
             format!("Saving screenshot   {level}%")
         };
@@ -211,14 +213,11 @@ impl App {
         item(5, "Open Snapink");
         item(6, "Open capture folder");
         item(7, "Settings");
-        item(
-            16,
-            if self.updates.available.is_some() {
-                "View update on GitHub"
-            } else {
-                "Check for updates…"
-            },
-        );
+        if self.updates.available.is_some() {
+            item(16, &self.updates.button());
+        } else {
+            item(16, "Check for updates…");
+        }
         item(17, "Quit Snapink");
         menu
     }

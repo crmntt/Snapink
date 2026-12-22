@@ -1,10 +1,12 @@
 use super::*;
 use std::path::Path;
 use windows::{
-    core::{IInspectable, Result, HSTRING},
+    core::{IInspectable, Interface, Result, HSTRING},
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
-    UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager},
+    UI::Notifications::{
+        NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
+    },
 };
 const ID: &str = "Snapink.Desktop";
 pub const OPEN: u32 = WM_APP + 7;
@@ -73,11 +75,24 @@ fn send(body: &str, tag: &str, hw: usize, sequence: usize) -> Result<Option<Toas
     doc.LoadXml(&HSTRING::from(body))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetTag(&HSTRING::from(tag))?;
+    let update = tag == "updates";
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
-        move |_, _| {
+        move |_, args| {
             if hw != 0 {
+                let action = if !update {
+                    OPEN
+                } else if args
+                    .as_ref()
+                    .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
+                    .and_then(|a| a.Arguments().ok())
+                    .is_some_and(|a| a == "update")
+                {
+                    updates::INSTALL
+                } else {
+                    updates::SHOW
+                };
                 unsafe {
-                    PostMessageW(hw as HWND, OPEN, sequence, 0);
+                    PostMessageW(hw as HWND, action, sequence, 0);
                 }
             }
             Ok(())
@@ -86,16 +101,15 @@ fn send(body: &str, tag: &str, hw: usize, sequence: usize) -> Result<Option<Toas
     notifier.Show(&toast)?;
     Ok(Some(toast))
 }
-pub fn update(v: &semver::Version) {
-    let link = updates::RELEASES;
-    let _ = send(
+pub fn update(v: &semver::Version, main: HWND) -> Option<ToastNotification> {
+    send(
         &format!(
-            r#"<toast activationType="protocol" launch="{link}"><visual><binding template="ToastGeneric"><text>Snapink v{v} available</text><text>View the release on GitHub</text></binding></visual><audio silent="true"/></toast>"#
+            r#"<toast><visual><binding template="ToastGeneric"><text>Snapink v{v} available</text><text>Choose Update to download and restart Snapink.</text></binding></visual><actions><action content="Update" arguments="update"/></actions><audio silent="true"/></toast>"#
         ),
         "updates",
+        main as usize,
         0,
-        0,
-    );
+    ).ok().flatten()
 }
 pub fn ocr(message: &str) {
     // Only status messages, never recognized text, enter notification history.

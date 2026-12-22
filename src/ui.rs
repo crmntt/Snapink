@@ -1458,10 +1458,10 @@ impl App {
             &self.status
         } else if self.recording.is_some() {
             "Press a shortcut, or press Esc to cancel."
-        } else if self.updates.available.is_some() {
-            "A new version is available. Choose View to open GitHub Releases."
         } else if !self.updates.message.is_empty() {
             &self.updates.message
+        } else if self.updates.available.is_some() {
+            "Choose Update to download the new version and restart Snapink."
         } else {
             "Click a shortcut to change it. Changes save automatically."
         };

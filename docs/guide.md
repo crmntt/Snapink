@@ -12,7 +12,15 @@ Open **Settings** on the home screen or right-click the tray icon and choose **S
 - **Always optimize** is on by default. It increases lossless PNG compression, uses JPEG quality 88 instead of 93, builds a GIF palette from changing pixels, increases WebP compression, and runs a second H.264 compression pass for MP4. Turn it off for faster saves. The tray icon shows progress during longer saves and encoding.
 - **Start with Windows** starts the app in the tray when you sign in. This points to the current Snapink.exe. If you move the executable, turn the option back on from the new location.
 - **Windows notifications** uses Windows banners for screenshots, recordings, copied colors and available updates. Turning this off silences notifications. Windows controls banner visibility and placement. Click a capture banner to open the file while Snapink is running. The most recent recording preview is stored as a small image in `%LOCALAPPDATA%\Snapink\recording-preview.png` when notifications are enabled.
-- **Auto-check updates** checks the latest stable GitHub release at startup if due and about once a day while Snapink runs. It sends no screenshots or recordings. Use **Check now** in Settings or **Check for updates** in the tray to check manually. When an update is available, choose **View** to open GitHub. To update, quit Snapink from the tray, replace the EXE and start it again.
+- **Auto-check updates** checks GitHub for a stable release about once a day. You decide when to install it.
+
+## Updating Snapink
+
+Click **Update** on the home screen, in Settings, in the tray menu or on the Windows update notification. To check manually, use **Settings → Check now** or **Check for updates** in the tray.
+
+Snapink downloads the Windows executable from the selected GitHub release and checks its size and SHA-256 checksum. The button and tray icon show progress. If a capture, recording, save or OCR job is in progress, Snapink waits for it to finish before replacing the EXE and restarting. Your shortcuts, settings and startup path stay the same.
+
+**Upgrading from v0.2.0 or earlier?** Quit Snapink from the tray, replace the old file with the [latest Snapink.exe](https://github.com/crmntt/Snapink/releases/latest/download/Snapink.exe) and open it again. Keep it in a folder you can write to so future updates can replace it in place.
 
 ## Copy text with OCR
 
