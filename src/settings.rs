@@ -101,6 +101,7 @@ pub struct Preferences {
     pub root: Option<PathBuf>,
     pub startup: bool,
     pub native: bool,
+    pub reveal_on_click: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -114,6 +115,7 @@ impl Default for Preferences {
             root: None,
             startup: false,
             native: true,
+            reveal_on_click: false,
         }
     }
 }
@@ -132,6 +134,7 @@ impl Preferences {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute()),
             native: read(SETTINGS, "Notifications").as_deref() != Some("off"),
+            reveal_on_click: read(SETTINGS, "NotificationClick").as_deref() == Some("explorer"),
             startup: read(RUN, "Snapink")
                 .is_some_and(|s| start_command().is_ok_and(|cmd| cmd == s)),
             ..Self::default()
@@ -277,6 +280,11 @@ impl App {
                 let value = if self.prefs.native { "off" } else { "windows" };
                 write(SETTINGS, "Notifications", Some(value))?;
                 self.prefs.native = !self.prefs.native;
+            }
+            Action::RevealOnClick => {
+                let reveal = !self.prefs.reveal_on_click;
+                write(SETTINGS, "NotificationClick", reveal.then_some("explorer"))?;
+                self.prefs.reveal_on_click = reveal;
             }
             Action::Browse => {
                 let initial = self.prefs.location().unwrap_or_default();
@@ -434,7 +442,14 @@ fn preferences_roundtrip() {
         assert!(!Preferences::load().updates);
         app.preference(Action::AutoUpdates).unwrap();
         assert!(Preferences::load().updates);
+        write(SETTINGS, "NotificationClick", None).unwrap();
+        assert!(!Preferences::load().reveal_on_click);
+        app.act(Action::RevealOnClick);
+        assert!(Preferences::load().reveal_on_click);
         app.act(Action::Notify);
+        assert!(Preferences::load().reveal_on_click);
+        app.act(Action::RevealOnClick);
+        assert!(!Preferences::load().reveal_on_click);
         app.act(Action::Optimize);
         assert!(!Preferences::load().optimize);
         app.act(Action::Optimize);

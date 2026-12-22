@@ -1,6 +1,8 @@
 # Snapink guide
 
-Run Snapink.exe on Windows. Look for the purple capture icon in the system tray, including the hidden icons menu. Left-click it to open Snapink. Right-click for **Capture**, **Tools**, **Record** and **Snapink**. Choose a region or full screen under **Record**, then select MP4, GIF or WebP. Closing or minimizing the home window returns to the tray. Launching the executable again opens the existing app.
+Keep `Snapink.exe` in a writable folder and run it once. Search for **Snapink** in the Windows Start menu to open the home screen. The shortcut belongs to your Windows account and points to that EXE. If you delete the shortcut, you can restore it by running `.\Snapink.exe --register-start-menu` in PowerShell from the app folder.
+
+Look for the purple capture icon in the system tray, including the hidden icons menu. Left-click it to open Snapink. Right-click for **Capture**, **Tools**, **Record** and **Snapink**. Choose a region or full screen under **Record**, then select MP4, GIF or WebP. Closing or minimizing the home window returns to the tray. Launching the executable again opens the existing app.
 
 ## Settings
 
@@ -11,7 +13,8 @@ Open **Settings** on the home screen or right-click the tray icon and choose **S
 - **Auto-save after selection** saves a new region screenshot as soon as you release the mouse. It uses the current format, folder, optimization and preview settings. It leaves the clipboard alone. Turn it off to annotate before saving. Full-screen screenshots still open in the editor.
 - **Always optimize** is on by default. It increases lossless PNG compression, uses JPEG quality 88 instead of 93, builds a GIF palette from changing pixels, increases WebP compression, and runs a second H.264 compression pass for MP4. Turn it off for faster saves. The tray icon shows progress during longer saves and encoding.
 - **Start with Windows** starts the app in the tray when you sign in. This points to the current Snapink.exe. If you move the executable, turn the option back on from the new location.
-- **Windows notifications** uses Windows banners for screenshots, recordings, copied colors and available updates. Turning this off silences notifications. Windows controls banner visibility and placement. Click a capture banner to open the file while Snapink is running. The most recent recording preview is stored as a small image in `%LOCALAPPDATA%\Snapink\recording-preview.png` when notifications are enabled.
+- **Windows notifications** uses Windows banners for screenshots, recordings, copied colors and available updates. Turning this off silences notifications. Windows controls banner visibility and placement. The most recent recording preview is stored as a small image in `%LOCALAPPDATA%\Snapink\recording-preview.png` when notifications are enabled.
+- **On notification click** controls what happens when you click a screenshot or recording banner while Snapink is running. **Open file** is the default. **Show in Explorer** opens the folder with the saved file selected. The **Latest capture** shortcut on the home screen always opens the file.
 - **Auto-check updates** checks GitHub for a stable release about once a day. You decide when to install it.
 
 ## Updating Snapink
@@ -38,7 +41,7 @@ Choose **GIF**, **WebP** or **MP4 video** on the home screen, then **Record regi
 
 - A click-through outline marks the capture area. Red means recording and amber means paused. Windows excludes the outline and timer from the recording.
 - Drag the timer to move the floating controls. **Pause** and **Resume** exclude idle time. **Stop** finishes and saves the recording. **Abort** discards it. Right-click the tray icon for the same controls.
-- A red dot means recording, amber bars mean paused and a green ring shows encoding progress. Click the Windows notification to open the saved file.
+- A red dot means recording, amber bars mean paused and a green ring shows encoding progress. Click the Windows notification to open the recording or select it in Explorer, depending on your settings.
 - **App audio** is off by default. Turn it on beside **MP4 video** or check **App audio for MP4** in the tray menu. Snapink remembers the setting. A window click selects that app. A drag selects the app at the center of the region. Check the audio source shown before releasing. Full screen uses the foreground app when Snapink hides.
 - Audio stays with that process and its children when focus changes. Other tabs or windows sharing that process tree can be audible. Snapink never switches to microphone or system-wide sound. App audio requires [Windows process loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) and an FFmpeg build with AAC encoding. If Windows cannot isolate the app, select an app window or turn off audio.
 - Recordings include the mouse pointer. GIF and WebP are silent. Animated GIF and WebP target 12 fps and MP4 targets 24 fps. MP4 pads odd dimensions to the next even pixel. Frame rate depends on the computer and capture size.

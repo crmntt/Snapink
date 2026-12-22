@@ -8,8 +8,22 @@ use windows::{
         NotificationSetting, ToastActivatedEventArgs, ToastNotification, ToastNotificationManager,
     },
 };
-const ID: &str = "Snapink.Desktop";
+pub const ID: &str = "Snapink.Desktop";
 pub const OPEN: u32 = WM_APP + 7;
+
+pub unsafe fn reveal(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut item = null_mut();
+    if SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut()) < 0 || item.is_null()
+    {
+        return false;
+    }
+    // With a single absolute item ID, the shell opens its parent and selects it.
+    let result = SHOpenFolderAndSelectItems(item, 0, std::ptr::null(), 0);
+    CoTaskMemFree(item.cast());
+    result >= 0
+}
 
 pub fn initialize() {
     unsafe {
@@ -194,6 +208,41 @@ fn uri_and_xml() {
     assert!(data.contains("file:///C:/My%20%231/A%20%26%20B%20%282%29.png"));
     assert!(data.contains("A &amp; B (2).png"));
 }
+#[test]
+#[ignore = "Opens Explorer with a generated capture selected"]
+fn reveal_capture() {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join("Snapink Explorer test");
+    let file = output::save(&dir, "Café & notes #1", false, 2, 2, &[128; 12]).unwrap();
+    unsafe {
+        assert!(CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as _) >= 0);
+        let mut app = App::new();
+        app.prefs.reveal_on_click = true;
+        app.last = Some((file.clone(), Canvas::new(2, 2)));
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(
+            xml(&file, "Screenshot saved", None).unwrap(),
+        ))
+        .unwrap();
+        app.banner = Some(ToastNotification::CreateToastNotification(&doc).unwrap());
+        app.input(&MSG {
+            message: OPEN,
+            wParam: app.sequence,
+            ..Default::default()
+        });
+        assert!(app.status.is_empty());
+        println!("Selected {}", file.display());
+        drop(app);
+        drop(doc);
+        CoUninitialize();
+    }
+}
+
 #[test]
 #[ignore = "Displays one native banner using a generated test image"]
 fn windows_banner() {

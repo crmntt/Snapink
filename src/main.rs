@@ -20,6 +20,7 @@ use recorder::Mode;
 mod overlay;
 mod selection;
 mod settings;
+mod shortcut;
 mod styles;
 mod tray;
 mod ui;
@@ -93,6 +94,7 @@ enum Action {
     Record(usize),
     Startup,
     Notify,
+    RevealOnClick,
     Browse,
     Pictures,
     Move,
@@ -408,6 +410,7 @@ impl App {
             | Action::Record(_)
             | Action::Startup
             | Action::Notify
+            | Action::RevealOnClick
             | Action::Browse
             | Action::Pictures => {
                 let from = if a == Action::Settings && self.motion.enabled {
@@ -440,6 +443,7 @@ impl App {
                         Action::Optimize => self.prefs.optimize,
                         Action::Startup => self.prefs.startup,
                         Action::Notify => self.prefs.native,
+                        Action::RevealOnClick => self.prefs.reveal_on_click,
                         _ => return,
                     } as u8 as f32;
                     self.motion
@@ -676,7 +680,14 @@ impl App {
         }
         if msg == notifications::OPEN {
             if self.sequence == m.wParam && self.desktop.is_none() && self.banner.is_some() {
-                self.act(Action::Open)
+                if !self.prefs.reveal_on_click {
+                    self.act(Action::Open)
+                } else if let Some((path, _)) = &self.last {
+                    if !notifications::reveal(path) {
+                        self.status = "Couldn’t select the saved file in File Explorer.".into();
+                        self.show();
+                    }
+                }
             }
             return;
         }
@@ -1275,6 +1286,11 @@ fn main() {
             null_mut(),
             windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as _,
         );
+        if std::env::args_os().any(|s| s == "--register-start-menu") {
+            let registered = shortcut::register(true, false).is_ok();
+            windows_sys::Win32::System::Com::CoUninitialize();
+            std::process::exit(i32::from(!registered));
+        }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let existing = FindWindowW(
             windows_sys::core::w!("Snapink"),
@@ -1288,6 +1304,9 @@ fn main() {
         }
         let mut a = App::new();
         notifications::initialize();
+        if !cfg!(debug_assertions) {
+            let _ = shortcut::register(false, restarted);
+        }
         a.load_preferences();
         a.main = window("Snapink", WS_OVERLAPPEDWINDOW, 0);
         let dark = 1i32;
@@ -1319,6 +1338,8 @@ fn main() {
             a.settings = true;
             a.updates.message =
                 concat!("Updated to Snapink v", env!("CARGO_PKG_VERSION"), ".").into();
+            a.show();
+        } else if !tray_launch && std::env::args_os().any(|s| s == "--show") {
             a.show();
         }
         SendMessageW(a.main, WM_SETICON, ICON_SMALL as _, a.icon as _);

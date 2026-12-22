@@ -1421,9 +1421,9 @@ impl App {
             );
         }
 
-        c.card((0, 336 + extra, w, 82), INK, EDGE, 14);
+        c.card((0, 336 + extra, left, 82), INK, EDGE, 14);
         c.label(
-            (20, 346 + extra, w - 248, 28),
+            (20, 348 + extra, left - 220, 28),
             "Save folder",
             16,
             TEXT,
@@ -1431,7 +1431,7 @@ impl App {
             false,
         );
         c.label(
-            (20, 375 + extra, w - 248, 28),
+            (20, 379 + extra, left - 40, 28),
             &format!("{}   /   YYYY-MM-DD", self.prefs.folder_label()),
             14,
             SUB,
@@ -1442,7 +1442,7 @@ impl App {
             self.setting_button(
                 c,
                 o,
-                (w - 212, 358 + extra, 86, 38),
+                (left - 202, 346 + extra, 80, 32),
                 Action::Pictures,
                 "Reset",
             )
@@ -1450,10 +1450,52 @@ impl App {
         self.setting_button(
             c,
             o,
-            (w - 116, 358 + extra, 96, 38),
+            (left - 112, 346 + extra, 96, 32),
             Action::Browse,
             "Browse…",
         );
+        c.card((right, 336 + extra, w - right, 82), INK, EDGE, 14);
+        c.label(
+            (right + 20, 342 + extra, w - right - 40, 28),
+            "On notification click",
+            16,
+            TEXT,
+            true,
+            false,
+        );
+        let action = Action::RevealOnClick;
+        let reveal = self.prefs.reveal_on_click;
+        let slide = self
+            .motion
+            .value(Track::Switch(action), reveal as u8 as f32);
+        let x = right + 16;
+        let y = 371 + extra;
+        let width = w - right - 32;
+        let split = width * 2 / 5;
+        c.card((x, y, width, 36), BG, EDGE, 10);
+        let choices = [
+            ((x + 3, y + 3, split - 4, 30), "Open file"),
+            (
+                (x + split + 1, y + 3, width - split - 4, 30),
+                "Show in Explorer",
+            ),
+        ];
+        let other = choices[(!reveal) as usize].0;
+        let hit = offset(other, o);
+        self.buttons.push((hit, action));
+        let hover = self.motion.hover(action, inside(hit, self.mouse));
+        c.panel(other, tint(BG, LIFT, hover), 8);
+        let dx = ((split - 2) as f32 * slide).round() as i32;
+        let dw = ((width - 2 * split) as f32 * slide).round() as i32;
+        c.card(
+            (x + 3 + dx, y + 3, split - 4 + dw, 30),
+            0x423865,
+            0x685499,
+            8,
+        );
+        for ((r, text), active) in choices.into_iter().zip([1. - slide, slide]) {
+            c.label(r, text, 14, tint(SUB, 0xebe5ff, active), true, true);
+        }
         let hint = if !self.status.is_empty() {
             &self.status
         } else if self.recording.is_some() {
@@ -1511,7 +1553,7 @@ fn settings_page() {
     app.prefs.auto_save = true;
     let page = Canvas::new(832, 480);
     app.layout(&page);
-    assert_eq!(app.buttons.len(), 13);
+    assert_eq!(app.buttons.len(), 14);
     println!(
         "{}",
         output::save(
